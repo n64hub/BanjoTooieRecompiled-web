@@ -79,10 +79,6 @@ then put back the list's header. The list's header says what was played.
 
 ## How it plays
 
-How the page plays is recorded in N64Recomp-browser's
-[plays.jsonl](https://github.com/n64hub/N64Recomp-browser/blob/main/plays.jsonl) and its
-[games table](https://github.com/n64hub/N64Recomp-browser#games).
-
 The desktop build (upstream's release, Windows, RTX 2070) runs the game at 30 frames a second at the first map of Jinjo
 Village, Glitter Gulch Mine, Ordnance Storage, Mayahem Temple and Cloud Cuckooland, 12 in Terrydactyland and 10 in
 Hailfire Peaks, and doesn't crash entering Ordnance Storage or Mayahem Temple.

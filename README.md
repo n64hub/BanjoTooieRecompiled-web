@@ -12,8 +12,7 @@
 
 **Play it in the browser: https://n64hub.com/banjo-tooie/**, with your own ROM, picked in the
 launcher and kept in the browser. It needs WebGPU (Chrome or Edge 113 and up, or Firefox 141 and up on Windows). The
-page is built from this branch and published with N64Recomp-browser's `tools/publish_page.sh`, so it can be a commit
-or two behind.
+page is built from this branch, so it can be a commit or two behind.
 
 A native PC port of **Banjo-Tooie (USA)** produced by statically recompiling the
 original N64 ROM with [N64Recomp](https://github.com/N64Recomp/N64Recomp), and
