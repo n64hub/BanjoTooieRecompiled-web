@@ -178,7 +178,7 @@ index 038eace..b410f7f 100644
              // Only applies to raw triangle geometry from LLE triangle commands.
              uint32_t rawVertexStart;
 diff --git a/src/hle/rt64_game_frame.cpp b/src/hle/rt64_game_frame.cpp
-index 87392d0..ff53fa7 100644
+index 87392d0..7c68917 100644
 --- a/src/hle/rt64_game_frame.cpp
 +++ b/src/hle/rt64_game_frame.cpp
 @@ -9,6 +9,53 @@
@@ -978,7 +978,7 @@ index 87392d0..ff53fa7 100644
              if (!modifiedBuffers.empty()) {
                  workloadsModified[workloads[w]].merge(modifiedBuffers);
              }
-@@ -328,27 +1068,102 @@ namespace RT64 {
+@@ -328,27 +1068,104 @@ namespace RT64 {
              }
          }
  
@@ -991,13 +991,15 @@ index 87392d0..ff53fa7 100644
 +            bool viewIdentity = false;
 +        };
 +
-+        struct SceneMatchCandidate {
-+            uint32_t curIndex;
-+            uint32_t prevIndex;
++        // A MatchCandidate whose difference is the cameras' matrix difference, so what filters or guards the scenes'
++        // candidates as MatchCandidates applies to these too; they sort by the tiers below first.
++        struct SceneMatchCandidate : MatchCandidate {
 +            uint8_t idMismatchTier;
 +            bool viewIdentityMismatch;
 +            bool callScaleMismatch;
-+            float matrixDiff;
++
++            SceneMatchCandidate(uint32_t curIndex, uint32_t prevIndex, uint8_t idMismatchTier, bool viewIdentityMismatch, bool callScaleMismatch, float matrixDiff)
++                : MatchCandidate(curIndex, prevIndex, matrixDiff), idMismatchTier(idMismatchTier), viewIdentityMismatch(viewIdentityMismatch), callScaleMismatch(callScaleMismatch) {}
 +
 +            bool operator<(const SceneMatchCandidate &rhs) const {
 +                if (idMismatchTier != rhs.idMismatchTier) {
@@ -1009,7 +1011,7 @@ index 87392d0..ff53fa7 100644
 +                if (callScaleMismatch != rhs.callScaleMismatch) {
 +                    return !callScaleMismatch;
 +                }
-+                return matrixDiff < rhs.matrixDiff;
++                return difference < rhs.difference;
 +            }
 +        };
 +
@@ -1093,7 +1095,7 @@ index 87392d0..ff53fa7 100644
                  }
              }
  
-@@ -357,7 +1172,11 @@ namespace RT64 {
+@@ -357,7 +1174,11 @@ namespace RT64 {
              curScenesMatched.resize(curScenes.size());
              prevScenesMatched.resize(prevScenes.size());
              std::stable_sort(matchCandidates.begin(), matchCandidates.end());
@@ -1106,7 +1108,7 @@ index 87392d0..ff53fa7 100644
                  if (curScenesMatched[candidate.curIndex]) {
                      continue;
                  }
-@@ -385,6 +1204,10 @@ namespace RT64 {
+@@ -385,6 +1206,10 @@ namespace RT64 {
                      uploads.emplace_back(BufferUploader::Upload{ workload.drawData.velFloats.data(), { 0, workload.drawData.velFloats.size() }, sizeof(float), RenderBufferFlag::FORMATTED, { RenderFormat::R32_FLOAT }, &workload.drawBuffers.velocityBuffer });
                  }
  
@@ -1117,7 +1119,7 @@ index 87392d0..ff53fa7 100644
                  if (it.second.texcoordVelocity) {
                      uploads.emplace_back(BufferUploader::Upload{ workload.drawData.tcVelFloats.data(), { 0, workload.drawData.tcVelFloats.size() }, sizeof(float), RenderBufferFlag::FORMATTED, { RenderFormat::R32_FLOAT }, &workload.drawBuffers.texcoordVelocityBuffer });
                  }
-@@ -460,6 +1283,14 @@ namespace RT64 {
+@@ -460,6 +1285,14 @@ namespace RT64 {
                  const TransformGroup &curProjGroup = curWorkload.drawData.transformGroups[curProjGroupIndex];
                  const TransformGroup &prevProjGroup = prevWorkload.drawData.transformGroups[prevProjGroupIndex];
  
@@ -1132,7 +1134,7 @@ index 87392d0..ff53fa7 100644
                  // Cameras usually look better with simple interpolation, so default decomposition to off.
                  bool projectionDecompose = false;
                  uint8_t projectionLinearComponent = G_EX_COMPONENT_INTERPOLATE;
-@@ -467,6 +1298,7 @@ namespace RT64 {
+@@ -467,6 +1300,7 @@ namespace RT64 {
                  uint8_t projectionScaleComponent = G_EX_COMPONENT_INTERPOLATE;
                  uint8_t projectionSkewComponent = G_EX_COMPONENT_INTERPOLATE;
                  uint8_t projectionPerspectiveComponent = G_EX_COMPONENT_INTERPOLATE;
@@ -1140,7 +1142,7 @@ index 87392d0..ff53fa7 100644
                  if ((curProjGroup.matrixId != G_EX_ID_IGNORE) && (curProjGroup.matrixId != G_EX_ID_AUTO)) {
                      projectionDecompose = curProjGroup.decompose;
                      projectionLinearComponent = curProjGroup.positionInterpolation;
-@@ -474,10 +1306,13 @@ namespace RT64 {
+@@ -474,10 +1308,13 @@ namespace RT64 {
                      projectionScaleComponent = curProjGroup.scaleInterpolation;
                      projectionSkewComponent = curProjGroup.skewInterpolation;
                      projectionPerspectiveComponent = curProjGroup.perspectiveInterpolation;
@@ -1156,7 +1158,7 @@ index 87392d0..ff53fa7 100644
                  }
  
                  if (viewProjMap.mapped) {
-@@ -578,6 +1413,38 @@ namespace RT64 {
+@@ -578,6 +1415,38 @@ namespace RT64 {
          thread_local std::vector<MatchCandidate> matchCandidates;
          matchCandidates.clear();
  
@@ -1195,7 +1197,7 @@ index 87392d0..ff53fa7 100644
          const RigidBody *prevRigidBody;
          const hlslpp::float4x4 &firstCurViewProj = firstCurWorkload.drawData.viewProjTransforms[firstCurProj.transformsIndex];
          const hlslpp::float4x4 &firstPrevViewProj = firstPrevWorkload.drawData.viewProjTransforms[firstPrevProj.transformsIndex];
-@@ -588,13 +1455,19 @@ namespace RT64 {
+@@ -588,13 +1457,19 @@ namespace RT64 {
  
              TransformMatchResult matchResult = computeTransformMatch(curTransform, firstCurViewProj, prevTransform, firstPrevViewProj, prevRigidBody);
              if (matchResult.valid) {
@@ -1216,7 +1218,7 @@ index 87392d0..ff53fa7 100644
              if (firstCurWorkloadMap.transforms[candidate.curIndex].mapped) {
                  continue;
              }
-@@ -610,6 +1483,8 @@ namespace RT64 {
+@@ -610,6 +1485,8 @@ namespace RT64 {
              workloadsModified[firstCurProjIndices.workloadIndex].merge(modifiedBuffers);
          }
  
@@ -1225,7 +1227,7 @@ index 87392d0..ff53fa7 100644
          // Check for tile matches.
          for (const IndexPair &indices : tileCheckSet) {
              if (firstCurWorkloadMap.tiles[indices.first].mapped) {
-@@ -709,6 +1584,622 @@ namespace RT64 {
+@@ -709,6 +1586,622 @@ namespace RT64 {
          }
      }
  
@@ -1848,7 +1850,7 @@ index 87392d0..ff53fa7 100644
      void GameFrame::matchTransform(Workload &curWorkload, const Workload &prevWorkload, GameFrameMap::WorkloadMap &curWorkloadMap, const GameFrameMap::WorkloadMap *prevWorkloadMap, uint32_t curTransformIndex, uint32_t prevTransformIndex, ModifiedBuffers &modifiedBuffers) {
          GameFrameMap::TransformMap &curTransformMap = curWorkloadMap.transforms[curTransformIndex];
          if (prevWorkloadMap != nullptr) {
-@@ -723,17 +2214,39 @@ namespace RT64 {
+@@ -723,17 +2216,39 @@ namespace RT64 {
          curTransformMap.rigidBody.updateAngular(prevTransform, curTransform, curGroup.rotationInterpolation, curGroup.scaleInterpolation, curGroup.skewInterpolation);
          curTransformMap.rigidBody.updatePerspective(prevTransform, curTransform, curGroup.perspectiveInterpolation);
          curTransformMap.rigidBody.updateDecomposition(curTransform, curGroup.decompose);
@@ -1889,7 +1891,7 @@ index 87392d0..ff53fa7 100644
              const std::vector<float> &curPosFloats = curWorkload.drawData.posFloats;
              const std::vector<float> &prevPosFloats = prevWorkload.drawData.posFloats;
              std::vector<float> &curVelFloats = curWorkload.drawData.velFloats;
-@@ -744,13 +2257,116 @@ namespace RT64 {
+@@ -744,13 +2259,116 @@ namespace RT64 {
                  const float *curPosFloatsRef = &curPosFloats[curVertexIndex * 3];
                  const float *prevPosFloatsRef = &prevPosFloats[prevVertexIndex * 3];
                  float *curVelFloatsRef = &curVelFloats[curVertexIndex * 3];
@@ -2008,7 +2010,7 @@ index 87392d0..ff53fa7 100644
              }
          }
  
-@@ -1039,4 +2655,4 @@ namespace RT64 {
+@@ -1039,4 +2657,4 @@ namespace RT64 {
          }
      }
      */
