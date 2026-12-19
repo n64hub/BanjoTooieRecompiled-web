@@ -1079,6 +1079,8 @@ void initialize_config() {
                 g_bt_rt64_shadow_blur.store(*on ? 1U : 0U, std::memory_order_relaxed);
             }
         });
+#ifndef __EMSCRIPTEN__
+    // Not on the web page: RT64's bicubic sampling for it is left out of its WebGPU shaders, so it would do nothing.
     graphics.add_bool_option(
         "bt_upscale_2d",
         "Smooth 2D UI",
@@ -1091,6 +1093,7 @@ void initialize_config() {
                 g_bt_rt64_upscale_2d.store(*on ? 1U : 0U, std::memory_order_relaxed);
             }
         });
+#endif
     recompui::config::create_controls_tab();
     tooie::camera::register_config_tab();
     tooie::breegull::register_config_tab();

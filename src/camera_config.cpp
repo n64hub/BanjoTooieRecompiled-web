@@ -41,16 +41,21 @@ void register_config_tab() {
     config.add_number_option(speed_id, "Manual camera rotation speed",
         "Multiplier for manual third-person yaw; 1.0x is original N64 speed.",
         1.0, 4.0, 0.25, 2, false, initial.rotation_speed);
+#ifndef __EMSCRIPTEN__
+    // Not on the web page, where camera-debug.csv would be written where nobody can read it.
     config.add_bool_option(trace_id, "Camera diagnostic trace",
         "Log camera transition measurements to camera-debug.csv (for debugging).",
         initial.debug_trace);
+#endif
 
     config.add_option_change_callback(invert_id,
         [](auto current, auto, auto) { apply_inversion(current); });
     config.add_option_change_callback(speed_id,
         [](auto current, auto, auto) { apply_speed(current); });
+#ifndef __EMSCRIPTEN__
     config.add_option_change_callback(trace_id,
         [](auto current, auto, auto) { apply_trace(current); });
+#endif
 }
 
 void apply_loaded_config() {
@@ -59,6 +64,8 @@ void apply_loaded_config() {
     auto& config = recompui::config::get_config(tab_id);
     apply_inversion(config.get_option_value(invert_id));
     apply_speed(config.get_option_value(speed_id));
+#ifndef __EMSCRIPTEN__
     apply_trace(config.get_option_value(trace_id));
+#endif
 }
 } // namespace tooie::camera

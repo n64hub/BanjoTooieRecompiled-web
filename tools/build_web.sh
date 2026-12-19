@@ -32,11 +32,14 @@ fail() { printf '\nError: %s\n' "$*" >&2; exit 1; }
 # patches/ (tools/setup_deps.py), then N64Recomp-browser's web support on top: rt64 (with plume and hlslpp),
 # N64ModernRuntime (with the N64Recomp in it, whose recomp.h the recompiled code includes) and RecompFrontend, and
 # lib/N64Recomp, the recompiler. The web patches change some of the same lines, so once they are in setup_deps.py
-# can't tell its own are: the submodules are patched from scratch whenever they aren't as this left them.
+# can't tell its own are: the submodules are patched from scratch whenever they aren't as this left them. Where rt64's
+# web patch meets patches/rt64.patch, the files patches/web/files.txt names are left out of it, and their web change is
+# patches/web/rt64.patch, merged by hand with the port's from the N64Recomp-browser commit files.txt names; apply.cmake
+# --since then merges in what the web has changed in them after that commit, and stops where it meets the port's lines.
 TOOLS="lib/N64Recomp lib/N64ModernRuntime lib/rt64 lib/RecompFrontend"
 patched_state() {
     {
-        cat patches/*.patch lib/N64Recomp-browser/patches/*.patch
+        cat patches/*.patch patches/web/* lib/N64Recomp-browser/patches/*.patch
         git submodule status --recursive
         for tool in $TOOLS; do
             git -C "$tool" diff HEAD
@@ -60,7 +63,11 @@ if [ "$(cat "$PATCHED" 2> /dev/null)" != "$(patched_state 2> /dev/null)" ]; then
     # would conflict: thread_queue_remove's fix, which patches/N64ModernRuntime.patch makes with a null check too, and
     # the recompiler's jump tables read from another section, where patches/N64Recomp.patch rewrites that analysis.
     web_patch() { cmake -P lib/N64Recomp-browser/patches/apply.cmake "$@"; }
-    web_patch rt64 lib/rt64
+    shared() { awk -v p="$1" '!/^#/ && $1 == p { printf "%s ", $2 }' patches/web/files.txt; }
+    merged_from="$(sed -n 's/^# merged from N64Recomp-browser //p' patches/web/files.txt)"
+    web_patch rt64 lib/rt64 $(shared rt64)
+    git -C lib/rt64 apply --whitespace=nowarn "$ROOT/patches/web/rt64.patch"
+    web_patch rt64 lib/rt64 --since "$merged_from" $(shared rt64)
     web_patch plume lib/rt64/src/contrib/plume
     web_patch hlslpp lib/rt64/src/contrib/hlslpp
     web_patch N64ModernRuntime lib/N64ModernRuntime ultramodern/src/threadqueue.cpp

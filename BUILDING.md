@@ -10,7 +10,10 @@ patched by `patches/` as upstream patches them (`tools/setup_deps.py`).
 on top of those (its `patches/apply.cmake`) and makes the game a page (its `frontend/`). Where the two change the same
 code, `tools/build_web.sh` leaves N64Recomp-browser's change out of that file: `thread_queue_remove`, which upstream's
 runtime patch fixes too, and the recompiler's jump tables in another section, whose analysis upstream's N64Recomp
-patch rewrites.
+patch rewrites. Four of rt64's files, where upstream's shadows, interpolation and texture seams meet the web's change,
+are left out of N64Recomp-browser's rt64 patch and changed by `patches/web/rt64.patch`: the web's change merged by hand
+with upstream's, from the N64Recomp-browser commit `patches/web/files.txt` names. The build then merges in what
+N64Recomp-browser has changed in them since, and stops where that meets upstream's lines (that file says what to do).
 
 The page needs recompiled code of its own: the desktop's `RecompiledFuncs/` is C from upstream's N64Recomp, and the
 page's comes from the web-patched one, which writes a tail call as a `return_call` and keeps the FPU's rounding mode

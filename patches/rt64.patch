@@ -11,7 +11,7 @@ index 79dfc38..2d1aa1a 100644
  build_pixel_shader(  rt64 "src/shaders/TextureResolvePS.hlsl" "src/shaders/TextureResolveSamples2XPS.hlsl" "-D SAMPLES_2X")
  build_pixel_shader(  rt64 "src/shaders/TextureResolvePS.hlsl" "src/shaders/TextureResolveSamples4XPS.hlsl" "-D SAMPLES_4X")
 diff --git a/src/common/rt64_math.cpp b/src/common/rt64_math.cpp
-index c20fb51..38d33ad 100644
+index c20fb51..6fa7820 100644
 --- a/src/common/rt64_math.cpp
 +++ b/src/common/rt64_math.cpp
 @@ -6,6 +6,8 @@
@@ -23,35 +23,29 @@ index c20fb51..38d33ad 100644
  #include <memory>
  
  namespace RT64 {
-@@ -52,7 +54,19 @@ namespace RT64 {
+@@ -52,7 +54,17 @@ namespace RT64 {
          v[2][2] = -vp[2][3];
          v[3][2] = -vp[3][3];
  
 -        p[2][2] = vp[0][2] / v[0][2];
-+        // Every rotation row satisfies vp[i][2] = p[2][2] * v[i][2], so solve it from all three (least squares)
-+        // instead of from row 0 alone. Row 0 is the view axis' x component, which is ~0 whenever the camera faces
-+        // along Z: a 16.16 matrix then holds two tiny quantized values there (Banjo-Tooie: -0.0007 / -0.0007) and
-+        // their ratio is not the projection's (-1.0 against -1.016), which pushed distant geometry past the clip
-+        // volume for as long as the camera's yaw stayed within a few thousandths of zero.
-+        // BT_RT64_SPLITFIX=off restores the original row-0 split and drops the round-trip check below (A/B only).
-+        static const bool splitFixOff = []() {
-+            const char *env = std::getenv("BT_RT64_SPLITFIX");
-+            return (env != nullptr) && (env[0] == 'o') && (env[1] == 'f');
-+        }();
-+        const float zDotW = (vp[0][2] * v[0][2]) + (vp[1][2] * v[1][2]) + (vp[2][2] * v[2][2]);
-+        const float wDotW = sqr(v[0][2]) + sqr(v[1][2]) + sqr(v[2][2]);
-+        p[2][2] = splitFixOff ? (vp[0][2] / v[0][2]) : (zDotW / wDotW);
++        // From the row where the view's Z axis is largest: it is a unit vector, so that row's is at least 1/sqrt(3).
++        // Row 0's alone is near zero for a camera looking along the world's Z, and in a fixed-point matrix the ratio
++        // of two such small values was a different depth range every frame, or 0/0 and no decomposition at all.
++        int zRow = 0;
++        for (int i = 1; i < 3; i++) {
++            if (fabsf(v[i][2]) > fabsf(v[zRow][2])) {
++                zRow = i;
++            }
++        }
++
++        p[2][2] = vp[zRow][2] / v[zRow][2];
          p[3][2] = vp[3][2] - p[2][2] * v[3][2];
  
          p[0][0] = sqrtf(sqr(vp[0][0]) + sqr(vp[1][0]) + sqr(vp[2][0]));
-@@ -71,6 +85,35 @@ namespace RT64 {
+@@ -71,6 +83,31 @@ namespace RT64 {
          if (matrixIsNaN(v) || matrixIsNaN(p)) {
              v = hlslpp::float4x4::identity();
              p = vp;
-+            return;
-+        }
-+
-+        if (splitFixOff) {
 +            return;
 +        }
 +
@@ -184,10 +178,10 @@ index 038eace..b410f7f 100644
              // Only applies to raw triangle geometry from LLE triangle commands.
              uint32_t rawVertexStart;
 diff --git a/src/hle/rt64_game_frame.cpp b/src/hle/rt64_game_frame.cpp
-index 87392d0..bd936dc 100644
+index 87392d0..ff53fa7 100644
 --- a/src/hle/rt64_game_frame.cpp
 +++ b/src/hle/rt64_game_frame.cpp
-@@ -9,6 +9,52 @@
+@@ -9,6 +9,53 @@
  
  #include "xxHash/xxh3.h"
  
@@ -200,6 +194,7 @@ index 87392d0..bd936dc 100644
 +#include <cstring>
 +#include <string>
 +#include <unordered_map>
++#include <unordered_set>
 +#include <vector>
 +
 +// TEMPORARY diagnostic (Banjo-Tooie port). Counts the transforms matched by
@@ -240,7 +235,7 @@ index 87392d0..bd936dc 100644
  namespace RT64 {
      // GameFrame
      
-@@ -106,6 +152,10 @@ namespace RT64 {
+@@ -106,6 +153,10 @@ namespace RT64 {
                  for (uint32_t p = 0; p < fbPair.projectionCount; p++) {
                      const GameIndices::Projection newProj = { w, f, p };
                      const auto &fbPairProj = fbPair.projections[p];
@@ -251,7 +246,7 @@ index 87392d0..bd936dc 100644
                      switch (fbPairProj.type) {
                      case Projection::Type::Perspective:
                          addProjection(workloadQueue, newProj, perspectiveScenes);
-@@ -172,11 +222,13 @@ namespace RT64 {
+@@ -172,11 +223,13 @@ namespace RT64 {
          uint32_t curIndex = 0;
          uint32_t prevIndex = 0;
          float difference = FLT_MAX;
@@ -266,8 +261,8 @@ index 87392d0..bd936dc 100644
          }
      };
  
-@@ -252,6 +304,663 @@ namespace RT64 {
-         return matchResult;
+@@ -184,6 +237,663 @@ namespace RT64 {
+         return lhs.difference < rhs.difference;
      }
  
 +    // Banjo-Tooie port: untagged (G_EX_ID_AUTO) transforms are paired with the previous frame's greedily by
@@ -927,10 +922,10 @@ index 87392d0..bd936dc 100644
 +        }
 +    }
 +
-     void GameFrame::match(RenderWorker *worker, WorkloadQueue &workloadQueue, const GameFrame &prevFrame, BufferUploader *velocityUploader, bool &velocityUploaderUsed, bool &tileInterpolationUsed, bool &lookAtInterpolationUsed) {
-         tileInterpolationUsed = false;
-         lookAtInterpolationUsed = false;
-@@ -296,6 +1005,11 @@ namespace RT64 {
+     struct TransformMatchResult {
+         float positionDifference = FLT_MAX;
+         float orientationDifference = FLT_MAX;
+@@ -296,6 +1006,11 @@ namespace RT64 {
                  prevWorkloadMap = &prevFrame.frameMap.workloads[workloadMap.prevWorkloadIndex];
              }
  
@@ -942,7 +937,7 @@ index 87392d0..bd936dc 100644
              // Match the transforms linearly in the order they were submitted.
              ModifiedBuffers modifiedBuffers;
              auto curIt = curWorkload.transformIdMap.begin();
-@@ -309,12 +1023,37 @@ namespace RT64 {
+@@ -309,12 +1024,37 @@ namespace RT64 {
                      prevIt++;
                  }
                  else {
@@ -983,7 +978,7 @@ index 87392d0..bd936dc 100644
              if (!modifiedBuffers.empty()) {
                  workloadsModified[workloads[w]].merge(modifiedBuffers);
              }
-@@ -328,27 +1067,99 @@ namespace RT64 {
+@@ -328,27 +1068,102 @@ namespace RT64 {
              }
          }
  
@@ -1067,25 +1062,23 @@ index 87392d0..bd936dc 100644
 +            summarizeScenes(prevScenes, prevSceneSummaries);
 +
              matchCandidates.clear();
--            for (uint32_t i = 0; i < curScenes.size(); i++) {
--                const GameIndices::Projection curFirstProj = curScenes[i].projections[0];
+             for (uint32_t i = 0; i < curScenes.size(); i++) {
+                 const GameIndices::Projection curFirstProj = curScenes[i].projections[0];
 -                const Workload &curWorkload = workloadQueue.workloads[curFirstProj.workloadIndex];
 -                const FramebufferPair &curFbPair = curWorkload.fbPairs[curFirstProj.fbPairIndex];
 -                const Projection &curProj = curFbPair.projections[curFirstProj.projectionIndex];
 -                const hlslpp::float4x4 &curViewTransform = curWorkload.drawData.viewTransforms[curProj.transformsIndex];
 -                const hlslpp::float4x4 &curProjTransform = curWorkload.drawData.projTransforms[curProj.transformsIndex];
--                for (uint32_t j = 0; j < prevScenes.size(); j++) {
--                    const GameIndices::Projection prevFirstProj = prevScenes[j].projections[0];
--                    const Workload &prevWorkload = workloadQueue.workloads[prevFirstProj.workloadIndex];
++                const SceneMatchSummary &cur = curSceneSummaries[i];
++                const bool curExplicit = isExplicitMatrixId(cur.matrixId);
+                 for (uint32_t j = 0; j < prevScenes.size(); j++) {
+                     const GameIndices::Projection prevFirstProj = prevScenes[j].projections[0];
+                     const Workload &prevWorkload = workloadQueue.workloads[prevFirstProj.workloadIndex];
 -                    const FramebufferPair &prevFbPair = prevWorkload.fbPairs[prevFirstProj.fbPairIndex];
 -                    const Projection &prevProj = prevFbPair.projections[prevFirstProj.projectionIndex];
 -                    const hlslpp::float4x4 &prevViewTransform = prevWorkload.drawData.viewTransforms[prevProj.transformsIndex];
 -                    const hlslpp::float4x4 &prevProjTransform = prevWorkload.drawData.projTransforms[prevProj.transformsIndex];
 -                    matchCandidates.emplace_back(i, j, matrixDifference(curViewTransform, prevViewTransform) + matrixDifference(curProjTransform, prevProjTransform));
-+            for (uint32_t i = 0; i < curSceneSummaries.size(); i++) {
-+                const SceneMatchSummary &cur = curSceneSummaries[i];
-+                const bool curExplicit = isExplicitMatrixId(cur.matrixId);
-+                for (uint32_t j = 0; j < prevSceneSummaries.size(); j++) {
 +                    const SceneMatchSummary &prev = prevSceneSummaries[j];
 +                    const bool prevExplicit = isExplicitMatrixId(prev.matrixId);
 +                    const uint8_t idMismatchTier = (curExplicit && prevExplicit)
@@ -1100,7 +1093,7 @@ index 87392d0..bd936dc 100644
                  }
              }
  
-@@ -357,7 +1168,11 @@ namespace RT64 {
+@@ -357,7 +1172,11 @@ namespace RT64 {
              curScenesMatched.resize(curScenes.size());
              prevScenesMatched.resize(prevScenes.size());
              std::stable_sort(matchCandidates.begin(), matchCandidates.end());
@@ -1113,7 +1106,7 @@ index 87392d0..bd936dc 100644
                  if (curScenesMatched[candidate.curIndex]) {
                      continue;
                  }
-@@ -385,6 +1200,10 @@ namespace RT64 {
+@@ -385,6 +1204,10 @@ namespace RT64 {
                      uploads.emplace_back(BufferUploader::Upload{ workload.drawData.velFloats.data(), { 0, workload.drawData.velFloats.size() }, sizeof(float), RenderBufferFlag::FORMATTED, { RenderFormat::R32_FLOAT }, &workload.drawBuffers.velocityBuffer });
                  }
  
@@ -1124,7 +1117,7 @@ index 87392d0..bd936dc 100644
                  if (it.second.texcoordVelocity) {
                      uploads.emplace_back(BufferUploader::Upload{ workload.drawData.tcVelFloats.data(), { 0, workload.drawData.tcVelFloats.size() }, sizeof(float), RenderBufferFlag::FORMATTED, { RenderFormat::R32_FLOAT }, &workload.drawBuffers.texcoordVelocityBuffer });
                  }
-@@ -460,6 +1279,14 @@ namespace RT64 {
+@@ -460,6 +1283,14 @@ namespace RT64 {
                  const TransformGroup &curProjGroup = curWorkload.drawData.transformGroups[curProjGroupIndex];
                  const TransformGroup &prevProjGroup = prevWorkload.drawData.transformGroups[prevProjGroupIndex];
  
@@ -1139,7 +1132,7 @@ index 87392d0..bd936dc 100644
                  // Cameras usually look better with simple interpolation, so default decomposition to off.
                  bool projectionDecompose = false;
                  uint8_t projectionLinearComponent = G_EX_COMPONENT_INTERPOLATE;
-@@ -467,6 +1294,7 @@ namespace RT64 {
+@@ -467,6 +1298,7 @@ namespace RT64 {
                  uint8_t projectionScaleComponent = G_EX_COMPONENT_INTERPOLATE;
                  uint8_t projectionSkewComponent = G_EX_COMPONENT_INTERPOLATE;
                  uint8_t projectionPerspectiveComponent = G_EX_COMPONENT_INTERPOLATE;
@@ -1147,7 +1140,7 @@ index 87392d0..bd936dc 100644
                  if ((curProjGroup.matrixId != G_EX_ID_IGNORE) && (curProjGroup.matrixId != G_EX_ID_AUTO)) {
                      projectionDecompose = curProjGroup.decompose;
                      projectionLinearComponent = curProjGroup.positionInterpolation;
-@@ -474,10 +1302,13 @@ namespace RT64 {
+@@ -474,10 +1306,13 @@ namespace RT64 {
                      projectionScaleComponent = curProjGroup.scaleInterpolation;
                      projectionSkewComponent = curProjGroup.skewInterpolation;
                      projectionPerspectiveComponent = curProjGroup.perspectiveInterpolation;
@@ -1163,29 +1156,46 @@ index 87392d0..bd936dc 100644
                  }
  
                  if (viewProjMap.mapped) {
-@@ -517,6 +1348,11 @@ namespace RT64 {
-         tileCheckSet.clear();
-         lookAtCheckSet.clear();
+@@ -578,6 +1413,38 @@ namespace RT64 {
+         thread_local std::vector<MatchCandidate> matchCandidates;
+         matchCandidates.clear();
  
-+        // Banjo-Tooie port: the draw-call hash each AUTO (untagged) transform was matched under, so the
-+        // pairing gate can judge a pairing against the others of its kind (see autoPairGate).
++        // Banjo-Tooie port: the draw-call hash each AUTO (untagged) transform can be matched under, so the pairing
++        // gate can judge a pairing against the others of its kind (see autoPairGate): the first hash, in the call
++        // map's order, of a call that draws with the transform and that the previous frame has transform-matching
++        // calls of. Found in a pass of its own over the call maps rather than while the sets above are filled, so it
++        // holds however those are built.
 +        thread_local std::unordered_map<uint32_t, uint64_t> autoTransformHash;
++        thread_local std::unordered_set<uint64_t> prevMatchingHashes;
 +        autoTransformHash.clear();
++        prevMatchingHashes.clear();
++        for (const auto &prevIt : prevCallHashMap) {
++            if (prevIt.second.doTransformMatching) {
++                prevMatchingHashes.insert(prevIt.first);
++            }
++        }
 +
-         // Traverse the map and fill the set with all the combinations of transforms to check.
-         for (std::pair<uint64_t, GameCallMap> curIt : curCallHashMap) {
-             auto prevRange = prevCallHashMap.equal_range(curIt.first);
-@@ -543,6 +1379,9 @@ namespace RT64 {
-                         const TransformGroup &prevGroup = prevWorkload.drawData.transformGroups[prevGroupIndex];
-                         if ((curGroup.matrixId == prevGroup.matrixId) && ((curGroup.matrixId == G_EX_ID_AUTO) || ((curGroup.matrixId != G_EX_ID_IGNORE) && (curGroup.ordering == G_EX_ORDER_AUTO)))) {
-                             transformCheckSet.emplace(curWorldMatrix, prevWorldMatrix);
-+                            if (curGroup.matrixId == G_EX_ID_AUTO) {
-+                                autoTransformHash.emplace(curWorldMatrix, curIt.first);
-+                            }
-                         }
-                     }
-                 }
-@@ -588,13 +1427,19 @@ namespace RT64 {
++        for (const auto &curIt : curCallHashMap) {
++            if (!curIt.second.doTransformMatching || (prevMatchingHashes.count(curIt.first) == 0)) {
++                continue;
++            }
++
++            const GameIndices::Projection &curProjIndices = curScene.projections[curIt.second.sceneProjIndex];
++            const Workload &curWorkload = workloadQueue.workloads[curProjIndices.workloadIndex];
++            const Projection &curProj = curWorkload.fbPairs[curProjIndices.fbPairIndex].projections[curProjIndices.projectionIndex];
++            const GameCall &curCall = curProj.gameCalls[curIt.second.callIndex];
++            for (uint32_t m = curCall.callDesc.minWorldMatrix; m <= curCall.callDesc.maxWorldMatrix; m++) {
++                const TransformGroup &group = curWorkload.drawData.transformGroups[curWorkload.drawData.worldTransformGroups[m]];
++                if (group.matrixId == G_EX_ID_AUTO) {
++                    autoTransformHash.emplace(m, curIt.first);
++                }
++            }
++        }
++
+         const RigidBody *prevRigidBody;
+         const hlslpp::float4x4 &firstCurViewProj = firstCurWorkload.drawData.viewProjTransforms[firstCurProj.transformsIndex];
+         const hlslpp::float4x4 &firstPrevViewProj = firstPrevWorkload.drawData.viewProjTransforms[firstPrevProj.transformsIndex];
+@@ -588,13 +1455,19 @@ namespace RT64 {
  
              TransformMatchResult matchResult = computeTransformMatch(curTransform, firstCurViewProj, prevTransform, firstPrevViewProj, prevRigidBody);
              if (matchResult.valid) {
@@ -1206,16 +1216,16 @@ index 87392d0..bd936dc 100644
              if (firstCurWorkloadMap.transforms[candidate.curIndex].mapped) {
                  continue;
              }
-@@ -606,6 +1451,8 @@ namespace RT64 {
-             matchTransform(firstCurWorkload, firstPrevWorkload, firstCurWorkloadMap, firstPrevWorkloadMap, candidate.curIndex, candidate.prevIndex, modifiedBuffers);
+@@ -610,6 +1483,8 @@ namespace RT64 {
+             workloadsModified[firstCurProjIndices.workloadIndex].merge(modifiedBuffers);
          }
  
 +        propagatePlainLerpToModelRoots(firstCurWorkload, firstPrevWorkload, firstCurWorkloadMap);
 +
-         if (!modifiedBuffers.empty()) {
-             workloadsModified[firstCurProjIndices.workloadIndex].merge(modifiedBuffers);
-         }
-@@ -709,6 +1556,622 @@ namespace RT64 {
+         // Check for tile matches.
+         for (const IndexPair &indices : tileCheckSet) {
+             if (firstCurWorkloadMap.tiles[indices.first].mapped) {
+@@ -709,6 +1584,622 @@ namespace RT64 {
          }
      }
  
@@ -1838,7 +1848,7 @@ index 87392d0..bd936dc 100644
      void GameFrame::matchTransform(Workload &curWorkload, const Workload &prevWorkload, GameFrameMap::WorkloadMap &curWorkloadMap, const GameFrameMap::WorkloadMap *prevWorkloadMap, uint32_t curTransformIndex, uint32_t prevTransformIndex, ModifiedBuffers &modifiedBuffers) {
          GameFrameMap::TransformMap &curTransformMap = curWorkloadMap.transforms[curTransformIndex];
          if (prevWorkloadMap != nullptr) {
-@@ -723,17 +2186,39 @@ namespace RT64 {
+@@ -723,17 +2214,39 @@ namespace RT64 {
          curTransformMap.rigidBody.updateAngular(prevTransform, curTransform, curGroup.rotationInterpolation, curGroup.scaleInterpolation, curGroup.skewInterpolation);
          curTransformMap.rigidBody.updatePerspective(prevTransform, curTransform, curGroup.perspectiveInterpolation);
          curTransformMap.rigidBody.updateDecomposition(curTransform, curGroup.decompose);
@@ -1879,7 +1889,7 @@ index 87392d0..bd936dc 100644
              const std::vector<float> &curPosFloats = curWorkload.drawData.posFloats;
              const std::vector<float> &prevPosFloats = prevWorkload.drawData.posFloats;
              std::vector<float> &curVelFloats = curWorkload.drawData.velFloats;
-@@ -744,13 +2229,116 @@ namespace RT64 {
+@@ -744,13 +2257,116 @@ namespace RT64 {
                  const float *curPosFloatsRef = &curPosFloats[curVertexIndex * 3];
                  const float *prevPosFloatsRef = &prevPosFloats[prevVertexIndex * 3];
                  float *curVelFloatsRef = &curVelFloats[curVertexIndex * 3];
@@ -1998,7 +2008,7 @@ index 87392d0..bd936dc 100644
              }
          }
  
-@@ -1039,4 +2627,4 @@ namespace RT64 {
+@@ -1039,4 +2655,4 @@ namespace RT64 {
          }
      }
      */
@@ -2042,12 +2052,12 @@ index 00a72f6..6d3ec68 100644
      };
  
 diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
-index 7de5b69..f3995b8 100644
+index 7de5b69..98eae62 100644
 --- a/src/hle/rt64_present_queue.cpp
 +++ b/src/hle/rt64_present_queue.cpp
-@@ -9,7 +9,171 @@
+@@ -4,12 +4,176 @@
  
- #include "rt64_workload_queue.h"
+ #include "rt64_present_queue.h"
  
 +#include <chrono>
 +#include <cstdio>
@@ -2057,6 +2067,11 @@ index 7de5b69..f3995b8 100644
 +// is timed on the same clock as BT_AUTOPAD / BT_WARP. Null = the dump times itself from its first frame.
 +extern "C" { double (*g_bt_rt64_harness_seconds)() = nullptr; }
 +
+ #include "common/rt64_thread.h"
+ #include "rhi/rt64_render_hooks.h"
+ 
+ #include "rt64_workload_queue.h"
+ 
  namespace RT64 {
 +    // BT_RT64_FRAMEDUMP=<path>[,<step>[,<t0>[,<t1>]]] (testing): appends EVERY presented frame (game and
 +    // interpolated) to <path>, point-sampled every <step> pixels of the presented colour target, between t0 and

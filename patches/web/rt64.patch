@@ -1,0 +1,2805 @@
+diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
+index acaf499..13889d4 100644
+--- a/src/hle/rt64_workload_queue.cpp
++++ b/src/hle/rt64_workload_queue.cpp
+@@ -18,6 +18,13 @@ extern "C" double (*g_bt_rt64_harness_seconds)();
+ #include "rt64_present_queue.h"
+ #include "shared/rt64_texture_copy.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++
++#if defined(__EMSCRIPTEN__)
++#   include <emscripten.h>
++#endif
++
+ #define ENABLE_HIGH_RESOLUTION_RENDERER 1
+ 
+ namespace RT64 {
+@@ -55,9 +62,32 @@ namespace RT64 {
+         barrierCursor = int(workloads.size()) - 1;
+         workloadId = 0;
+         lastPresentId = 0;
++#   if RT64_GAME_FRAME_WORKLOADS
++        queuedPresents = {};
++        queuedPresentCursor = 0;
++        waitedWorkloadId = 0;
++        writerWaitedWorkloadId = 0;
++        lastFrameDrawnCount = 0;
++        lastFrameShownFbAddress = 0;
++        frameBeforeShownFbAddress = 0;
++        lastFrameCut = false;
++        lastFrameEndedNext = false;
++        heldWorkloadId = 0;
++        emptyEndedFrames = 0;
++        lastShownDrawn = 0;
++        emptyAfterShown = false;
++#   endif
+     }
+ 
+     void WorkloadQueue::advanceToNextWorkload() {
++#   if RT64_GAME_FRAME_WORKLOADS
++        // The thread that queues the workloads, which waitForWorkloadId() tells from the others.
++        {
++            const std::scoped_lock lock(cursorMutex);
++            writerThread = std::this_thread::get_id();
++        }
++#   endif
++
+         int nextWriteCursor = (writeCursor + 1) % workloads.size();
+ 
+         // Stall the thread until the barrier is lifted if we're trying to write on a workload being used by the GPU.
+@@ -76,6 +106,213 @@ namespace RT64 {
+         cursorCondition.notify_all();
+     }
+ 
++#if RT64_GAME_FRAME_WORKLOADS
++    // A present the game queued after the workload presentWorkloadId (State::updateScreen()), showing fbAddress.
++    void WorkloadQueue::presentQueued(uint64_t presentWorkloadId, uint32_t fbAddress) {
++        {
++            const std::scoped_lock lock(cursorMutex);
++            queuedPresents[queuedPresentCursor] = { presentWorkloadId, fbAddress };
++            queuedPresentCursor = (queuedPresentCursor + 1) % queuedPresents.size();
++            if (frameLog) {
++                fprintf(stderr, "PQ t=%lld wl=%llu fb=%08X\n", logTime(), (unsigned long long)(presentWorkloadId), fbAddress);
++            }
++        }
++
++        cursorCondition.notify_all();
++    }
++
++    // Whether the game waits in PresentQueue::advanceToNextPresent() for the present thread to move on, so it can queue
++    // no workload until a frame ends: it is there (presentAdvancing) and the present queue is full, as it checks there.
++    // A full present queue alone isn't that: the game goes on queueing workloads until its next present, and the rest of
++    // a held frame most often comes before it. Called with cursorMutex held, so the present queue's is taken under this
++    // queue's: the present thread takes none of this queue's under its own but workloadIdMutex, which is held alone
++    // everywhere.
++    bool WorkloadQueue::presentWaiting() const {
++        if (!presentAdvancing) {
++            return false;
++        }
++
++        PresentQueue &presentQueue = *ext.presentQueue;
++        const std::scoped_lock lock(presentQueue.cursorMutex);
++        return ((presentQueue.writeCursor + 1) % int(presentQueue.presents.size())) == presentQueue.barrierCursor;
++    }
++
++    // How many of the queued workloads from startCursor on are a game frame that has ended, or 0 while it may go on. A
++    // game can draw a frame in several workloads, one for each RSP task it ends with a full sync: one for each camera,
++    // and empty ones besides, or its shadows' render targets before the frame, as Jet Force Gemini does. A frame is
++    // what the workloads up to its present draw, so it ends:
++    // - at a present after one of its workloads that shows the framebuffer it drew to (Workload::shownFbAddress), once
++    //   it has as many workloads that draw as the frame before had, or else held as at a wait below: the VI can show a
++    //   frame's framebuffer before the game has drawn all of it. Mario Party's board, whose frames are three or four RSP
++    //   tasks into one framebuffer, presented it after the first now and then, a few times a minute, and the frame ended
++    //   there drew its 3D alone for a frame, without the characters, Toad, the HUD or a text box,
++    // - before a workload that starts the next one: an offscreen pass (Workload::offscreenOnly), or one that draws to
++    //   another framebuffer the VI shows, as the next frame of a game with two or three does, after one that has drawn,
++    // - where something waits for one of its workloads (waitForWorkloadId(): a present whose workload is the next
++    //   frame's offscreen pass, the setup's warm-up, a pause), once it has as many workloads that draw as the frame
++    //   before had, after HeldFrameLimit, or once the game waits for a free present (presentWaiting()), as it can't
++    //   queue the rest then, and at once where the thread that queues the workloads is what waits, for the same
++    //   reason: Pokémon Snap's port waits for each list's workload before its game goes on, and the camera check after
++    //   a course, a list of offscreen passes alone for each photo's thumbnail, sat out HeldFrameLimit twice a photo,
++    //   gaps of 430-930 ms where the game drew nothing. A present that shows the frame before can come in the
++    //   middle of the next one, and a frame ended there was drawn in two, each part matched against the whole frame
++    //   before, and its first part shown alone (the presentation's SkipBuffering shows a framebuffer as soon as a frame
++    //   draws to it). Mario Party's board, whose frames are six RSP tasks and whose VI shows its frame now and then
++    //   after four of the next one's, about every 0.4 s, drew Toad tiny and an object near him huge between its frames;
++    //   the rest of each such frame came 16-18 ms after the wait on an idle host, and up to 260 ms after on a busy one,
++    //   where its board flickered as the characters jumped out of the tube at its start. A frame of offscreen passes
++    //   alone is held the same way, for the workload that draws what the VI shows: Jet Force Gemini's shadow pass, the
++    //   next frame's, is queued before the present that waits for it on a fast host, and ended there as a frame of its
++    //   own it took the interpolated frames' counters from the frame before with one present, and the next frame was
++    //   matched against it: its levels showed no in-between frames, 60 presents a second uncapped where a slower host
++    //   showed 210-350,
++    // - where the queue is full, so the game never waits for a frame that can't end (WORKLOAD_QUEUE_SIZE),
++    // - and a workload the debugger repeats while paused is a frame of its own, as every workload was before.
++    // Workloads that draw nothing are part of the frame they are queued in. Called with cursorMutex held; end says why
++    // the frame ended.
++    uint32_t WorkloadQueue::endedGameFrame(int startCursor, GameFrameEnd &end) const {
++        const uint32_t queueSize = uint32_t(workloads.size());
++        uint32_t count = 0;
++        bool drawsShown = false;
++        uint32_t shownFbAddress = 0;
++        bool waitedFor = false;
++        bool writerWaited = false;
++        bool offscreen = false;
++        uint32_t drawnCount = 0;
++        const bool drawnEndsAtEmpty = lastFrameEndedNext && (lastFrameDrawnCount > 0) && (emptyEndedFrames >= EmptyEndedFrames);
++        for (int c = startCursor; c != writeCursor; c = (c + 1) % queueSize) {
++            const Workload &workload = workloads[c];
++            if (workload.paused) {
++                end = GameFrameEnd::Paused;
++                return (count > 0) ? count : 1;
++            }
++
++            if (drawsShown && (workload.offscreenOnly || (workload.drawsShown && (workload.shownFbAddress != shownFbAddress)))) {
++                end = GameFrameEnd::NextFrame;
++                return count;
++            }
++
++            count++;
++            if (workload.fbPairCount > 0) {
++                drawnCount++;
++            }
++            else if (drawnEndsAtEmpty && drawsShown && (shownFbAddress != lastFrameShownFbAddress)) {
++                end = GameFrameEnd::Drawn;
++                return count;
++            }
++
++            offscreen = offscreen || workload.offscreenOnly;
++            if (workload.drawsShown) {
++                drawsShown = true;
++                shownFbAddress = workload.shownFbAddress;
++            }
++
++            if (drawsShown) {
++                for (const QueuedPresent &present : queuedPresents) {
++                    if ((present.workloadId == workload.workloadId) && (present.fbAddress == shownFbAddress)) {
++                        if (drawnCount >= lastFrameDrawnCount) {
++                            end = GameFrameEnd::Present;
++                            return count;
++                        }
++
++                        waitedFor = true;
++                    }
++                }
++
++                // Once the last frame ended only at this one's first workload (or here), its present wasn't queued before
++                // the next frame began, and a frame ends where it has drawn a framebuffer the VI shows other than the one
++                // the frame before drew, in as many workloads that draw as the frame before had. Held for the next
++                // frame's first workload, each frame was drawn a game frame late: Turok 2, whose three framebuffers the
++                // VI shows two frames behind the one the game draws, ended every frame there, and its view showed a
++                // turn on the stick 100-170 ms after the game had turned it. A frame with more workloads than the one
++                // before is cut there and its rest drawn as the frame after it, as at a wait (lastFrameCut).
++                //
++                // A game that ends each frame with a workload that draws nothing, right after its last that draws the
++                // framebuffer the VI shows (emptyEndedFrames), has its frames end there instead (above), however many
++                // workloads they draw in: Mario Party 3's Parasol Plummet draws each frame in two RSP tasks, or three,
++                // and an empty one, the count changing every second or so as the players fall. By the count, a frame of
++                // three after frames of two was cut after its second, its third drawn as a game frame of its own, and a
++                // frame of two after frames of three was held for a third until the next frame began. Each was a frame
++                // shown twice or one skipped, and the wall the players fall past stopped or stepped twice as far.
++                if (!drawnEndsAtEmpty && lastFrameEndedNext && workload.drawsShown && (lastFrameDrawnCount > 0) &&
++                    (shownFbAddress != lastFrameShownFbAddress) && (drawnCount >= lastFrameDrawnCount))
++                {
++                    end = GameFrameEnd::Drawn;
++                    return count;
++                }
++            }
++
++            waitedFor = waitedFor || (workload.workloadId <= waitedWorkloadId);
++            writerWaited = writerWaited || (workload.workloadId <= writerWaitedWorkloadId);
++        }
++
++        const bool queueFull = ((writeCursor + 1) % queueSize) == uint32_t(barrierCursor);
++        if (queueFull) {
++            end = GameFrameEnd::QueueFull;
++            return count;
++        }
++
++        if (!waitedFor) {
++            return 0;
++        }
++
++        // A frame with fewer workloads that draw than the one before, or of offscreen passes alone, is held for the rest of
++        // them, up to HeldFrameLimit or until the game waits for a free present, unless the game waits for it itself.
++        if (((drawsShown && (drawnCount < lastFrameDrawnCount)) || (!drawsShown && offscreen)) && !writerWaited) {
++            const uint64_t firstWorkloadId = workloads[startCursor].workloadId;
++            const auto now = std::chrono::steady_clock::now();
++            if (heldWorkloadId != firstWorkloadId) {
++                heldWorkloadId = firstWorkloadId;
++                heldSince = now;
++            }
++
++            if (((now - heldSince) < HeldFrameLimit) && !presentWaiting()) {
++                return 0;
++            }
++
++            end = GameFrameEnd::HeldLimit;
++            return count;
++        }
++
++        end = GameFrameEnd::Wait;
++        return count;
++    }
++
++    // Milliseconds since 1970, the clock RT64_FRAME_LOG's lines are stamped with.
++    long long WorkloadQueue::logTime() {
++        const auto sinceEpoch = std::chrono::system_clock::now().time_since_epoch();
++        return (long long)(std::chrono::duration_cast<std::chrono::milliseconds>(sinceEpoch).count());
++    }
++
++    // One line for the game frame, the time in milliseconds since 1970 (to line up with a capture of the window), why it
++    // ended and how many of its workloads draw against the frame before's; then one for each of its workloads: whether
++    // it draws to a framebuffer the VI shows, and which, or is an offscreen pass, and each framebuffer it draws to as
++    // address/width. Called with cursorMutex held.
++    void WorkloadQueue::logGameFrame(int startCursor, uint32_t count, GameFrameEnd end) const {
++        static const char *EndNames[] = { "present", "next", "wait", "held", "full", "paused", "drawn" };
++        const long long ms = logTime();
++        uint32_t drawnCount = 0;
++        for (uint32_t i = 0; i < count; i++) {
++            drawnCount += (workloads[(startCursor + i) % workloads.size()].fbPairCount > 0) ? 1 : 0;
++        }
++
++        fprintf(stderr, "GF t=%lld n=%u end=%s drawn=%u before=%u\n", ms, count, EndNames[uint32_t(end)], drawnCount, lastFrameDrawnCount);
++        for (uint32_t i = 0; i < count; i++) {
++            const Workload &workload = workloads[(startCursor + i) % workloads.size()];
++            fprintf(stderr, "  WL %llu shown=%08X off=%d pairs=%u:", (unsigned long long)(workload.workloadId),
++                workload.drawsShown ? workload.shownFbAddress : 0U, workload.offscreenOnly ? 1 : 0, workload.fbPairCount);
++            for (uint32_t f = 0; f < workload.fbPairCount; f++) {
++                const FramebufferPair &fbPair = workload.fbPairs[f];
++                fprintf(stderr, " %08X/%u%s", fbPair.colorImage.address, fbPair.colorImage.width, fbPair.drawColorRect.isEmpty() ? "/empty" : "");
++            }
++
++            fprintf(stderr, "\n");
++        }
++
++        fflush(stderr);
++    }
++#endif
++
+     void WorkloadQueue::repeatLastWorkload() {
+         {
+             const std::scoped_lock lock(cursorMutex);
+@@ -99,6 +336,23 @@ namespace RT64 {
+     }
+ 
+     void WorkloadQueue::waitForWorkloadId(uint64_t waitId) {
++#   if RT64_GAME_FRAME_WORKLOADS
++        // The game frame with this workload in it ends where it is (endedGameFrame()).
++        {
++            const std::scoped_lock lock(cursorMutex);
++            waitedWorkloadId = std::max(waitedWorkloadId, waitId);
++            if (std::this_thread::get_id() == writerThread) {
++                writerWaitedWorkloadId = std::max(writerWaitedWorkloadId, waitId);
++            }
++
++            if (frameLog) {
++                fprintf(stderr, "WAIT t=%lld wl=%llu\n", logTime(), (unsigned long long)(waitId));
++            }
++        }
++
++        cursorCondition.notify_all();
++#   endif
++
+         std::unique_lock<std::mutex> workloadLock(workloadIdMutex);
+         workloadIdCondition.wait(workloadLock, [&]() {
+             return (waitId <= workloadId) || !threadsRunning;
+@@ -108,6 +362,14 @@ namespace RT64 {
+     void WorkloadQueue::setup(const External &ext) {
+         this->ext = ext;
+ 
++#   if RT64_GAME_FRAME_WORKLOADS
++        frameLog = (getenv("RT64_FRAME_LOG") != nullptr);
++#       if defined(__EMSCRIPTEN__)
++        // A page has no environment of its own: one opened with ?frame-log prints the log to the console.
++        frameLog = frameLog || (MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('frame-log') ? 1 : 0; }) != 0);
++#       endif
++#   endif
++
+         rspProcessor = std::make_unique<RSPProcessor>(ext.device);
+         vertexProcessor = std::make_unique<VertexProcessor>(ext.device);
+         framebufferRenderer = std::make_unique<FramebufferRenderer>(ext.workloadGraphicsWorker, true, ext.createdGraphicsAPI, ext.shaderLibrary);
+@@ -121,16 +383,23 @@ namespace RT64 {
+ 
+         threadsRunning = true;
+         renderThread = new std::thread(&WorkloadQueue::renderThreadLoop, this);
++#ifndef __EMSCRIPTEN__
++        // Not in a browser: it keeps a desktop driver from lowering the GPU's clock, which a page has no say in, and every
++        // dispatch would be a trip to the thread that owns the WebGPU device.
+         idleThread = new std::thread(&WorkloadQueue::idleThreadLoop, this);
++#endif
+     }
+ 
+     void WorkloadQueue::updateMultisampling() {
+         renderFramebufferManager->destroyAll();
+         dummyDepthTarget.reset();
++#   if RT64_WGSL
++        dummyDepthTargets.dummies.clear();
++#   endif
+         framebufferRenderer->updateMultisampling();
+     }
+ 
+-    void WorkloadQueue::threadConfigurationUpdate(hlslpp::uint2 viFbSize, WorkloadConfiguration &workloadConfig) {
++    void WorkloadQueue::threadConfigurationUpdate(hlslpp::uint2 viFbSize, float viPixelAspect, WorkloadConfiguration &workloadConfig) {
+         const std::scoped_lock lock(ext.sharedResources->configurationMutex);
+         const bool sizeChanged = ext.sharedResources->swapChainSizeChanged;
+         ext.sharedResources->swapChainSizeChanged = false;
+@@ -140,14 +409,17 @@ namespace RT64 {
+         const uint32_t MinimumReferenceHeight = 60;
+         const uint32_t referenceHeight = (viFbSize[1] > 0) ? std::max(viFbSize[1], MinimumReferenceHeight) : 240;
+ 
+-        // Compute the aspect ratio to be used for the frame.
++        // Compute the aspect ratio to be used for the frame. The ratios are the framebuffer's, in its own pixels: a
++        // ratio the TV shows (the window's, a manual target) is divided by the shape of those pixels, so a 512x240
++        // framebuffer (0.625) is 4:3 in a 4:3 window and widened under Expand by as much as a 320x240 one is.
+         workloadConfig.aspectRatioSource = (viFbSize[1] > 0) ? float(viFbSize[0]) / float(viFbSize[1]) : (4.0f / 3.0f);
++        const float pixelAspect = (viFbSize[1] > 0) ? viPixelAspect : 1.0f;
+ 
+         const auto ratioMode = ext.sharedResources->userConfig.aspectRatio;
+         switch (ratioMode) {
+         case UserConfiguration::AspectRatio::Expand:
+             if ((ext.sharedResources->swapChainWidth > 0) && (ext.sharedResources->swapChainHeight > 0)) {
+-                const float derivedRatioTarget = float(ext.sharedResources->swapChainWidth) / float(ext.sharedResources->swapChainHeight);
++                const float derivedRatioTarget = float(ext.sharedResources->swapChainWidth) / float(ext.sharedResources->swapChainHeight) / pixelAspect;
+                 workloadConfig.aspectRatioTarget = std::max(derivedRatioTarget, workloadConfig.aspectRatioSource);
+             }
+             else {
+@@ -156,7 +428,7 @@ namespace RT64 {
+ 
+             break;
+         case UserConfiguration::AspectRatio::Manual:
+-            workloadConfig.aspectRatioTarget = float(ext.sharedResources->userConfig.aspectTarget);
++            workloadConfig.aspectRatioTarget = float(ext.sharedResources->userConfig.aspectTarget) / pixelAspect;
+             break;
+         case UserConfiguration::AspectRatio::Original:
+         default:
+@@ -172,7 +444,7 @@ namespace RT64 {
+             break;
+         case UserConfiguration::AspectRatio::Manual:
+             if ((ext.sharedResources->swapChainWidth > 0) && (ext.sharedResources->swapChainHeight > 0)) {
+-                const float reducedExtTarget = float(ext.sharedResources->userConfig.extAspectTarget) - workloadConfig.aspectRatioSource;
++                const float reducedExtTarget = float(ext.sharedResources->userConfig.extAspectTarget) / pixelAspect - workloadConfig.aspectRatioSource;
+                 const float reducedDisplayTarget = workloadConfig.aspectRatioTarget - workloadConfig.aspectRatioSource;
+                 if ((reducedExtTarget > 0.0f) && (reducedDisplayTarget > 0.0f)) {
+                     workloadConfig.extAspectPercentage = std::clamp((reducedExtTarget / reducedDisplayTarget), 0.0f, 1.0f);
+@@ -248,6 +520,12 @@ namespace RT64 {
+         // Store the rate that was chosen for the configuration.
+         ext.sharedResources->targetRate = workloadConfig.targetRate;
+ 
++        // A lower rate the present queue paces the frames to while the GPU can't keep up with this one (PresentQueue::pace()).
++        const uint32_t pacedRate = ext.sharedResources->pacedRate;
++        if ((pacedRate > 0) && (pacedRate < workloadConfig.targetRate)) {
++            workloadConfig.targetRate = pacedRate;
++        }
++
+ #   if RT_ENABLED
+         workloadConfig.raytracingEnabled = rtEnabled;
+ 
+@@ -269,10 +547,28 @@ namespace RT64 {
+             {
+                 // Wait until the other queue has stopped using the interpolated color targets.
+                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++#           if RT64_GAME_FRAME_WORKLOADS
++                // While a present holds either set of counters (InterpolatedFrameCounters::inUse), not until the current set
++                // has been presented: no present may ever show it, and the present that would can be waiting for this very
++                // workload, so this waited for good, the present thread and the game behind it. Mario Party 2's page stopped
++                // there at a window's resize now and then. Neither set keeps frames for a present to take after, from the
++                // targets cleared below: one that takes either presents its frame without the interpolated ones.
++                ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
++                    return (!ext.sharedResources->interpolatedFrames[0].inUse && !ext.sharedResources->interpolatedFrames[1].inUse) || !threadsRunning;
++                });
++
++                for (InterpolatedFrameCounters &counters : ext.sharedResources->interpolatedFrames) {
++                    counters.available = 0;
++                    counters.presented = counters.count;
++                    counters.skipped = true;
++                    counters.shown = false;
++                }
++#           else
+                 InterpolatedFrameCounters &curFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
+                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
+                     return curFrameCounters.presented >= curFrameCounters.available;
+                 });
++#           endif
+             }
+ 
+             std::scoped_lock<std::mutex> managerLock(ext.sharedResources->managerMutex);
+@@ -303,7 +599,7 @@ namespace RT64 {
+     
+     void WorkloadQueue::threadRenderFrame(GameFrame &curFrame, const GameFrame &prevFrame, const WorkloadConfiguration &workloadConfig,
+         const DebuggerRenderer &debuggerRenderer, const DebuggerCamera &debuggerCamera, float curFrameWeight, float prevFrameWeight,
+-        float deltaTimeMs, RenderTargetKey overrideTargetKey, int32_t overrideTargetFbPairIndex, RenderTarget *overrideTarget,
++        float deltaTimeMs, RenderTargetKey overrideTargetKey, uint32_t overrideTargetWorkload, int32_t overrideTargetFbPairIndex, RenderTarget *overrideTarget,
+         uint32_t overrideTargetModifier, bool uploadVelocity, bool uploadExtras, bool interpolateTiles, bool interpolateLookAts)
+     {
+ #   if ENABLE_HIGH_RESOLUTION_RENDERER
+@@ -314,6 +610,13 @@ namespace RT64 {
+ 
+         rendererCPUProfiler.start();
+ 
++        // RT64_FRAME_DUMP's draws.bin: the frame drawn now, which the framebuffer renderer's draws go under. Here, apart
++        // from the lines around the call that draws it, which games' own changes to RT64 change.
++        FrameDump *frameDump = FrameDump::get();
++        if (frameDump != nullptr) {
++            frameDump->addRenderedFrame(curFrameWeight);
++        }
++
+         const bool aspectRatioAdjustment = (abs(workloadConfig.aspectRatioScale - 1.0f) > 1e-6f);
+         const bool processProjections = aspectRatioAdjustment || prevFrame.matched|| curFrame.isDebuggerCameraEnabled(*this);
+         bool uploadProjections = false;
+@@ -396,6 +699,9 @@ namespace RT64 {
+                 rspParams.outputBuffers = &workload.outputBuffers;
+                 rspParams.prevFrameWeight = prevFrameWeight;
+                 rspParams.curFrameWeight = curFrameWeight;
++#           if RT64_PACKED_RSP_INPUTS
++                rspParams.packedSlot = w;
++#           endif
+                 rspProcessor->process(rspParams);
+             }
+ 
+@@ -410,6 +716,9 @@ namespace RT64 {
+                 vertexParams.outputBuffers = &workload.outputBuffers;
+                 vertexParams.curFrameWeight = curFrameWeight;
+                 vertexParams.prevFrameWeight = prevFrameWeight;
++#           if RT64_PACKED_RSP_INPUTS
++                vertexParams.packedSlot = w;
++#           endif
+                 vertexProcessor->process(vertexParams);
+             }
+ 
+@@ -437,6 +746,47 @@ namespace RT64 {
+                     nativeColorWidth = colorImg.width;
+                     nativeColorHeight = fbPair.drawColorRect.bottom(true);
+ 
++                    // The height becomes the target's, and RasterVS's clip space is built from it, so its bottom clips.
++                    // drawColorRect is fitted to where this game frame put the triangles, but an interpolated frame puts
++                    // them between the last game frame's place and this one's, and can put them lower: with the camera
++                    // pitching down, a band at the bottom was cut off while the framebuffer's height hadn't yet reached
++                    // it. The height is at least what the viewports the triangles were drawn through cover inside their
++                    // scissors, which the game sets and interpolation doesn't move. Not the scissor alone: it starts at
++                    // 8192 lines, and a game can draw to a small framebuffer under a screen-sized one.
++                    if (!fbPair.viewportRect.isNull()) {
++                        nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, fbPair.viewportRect.bottom(true))));
++                    }
++
++#               if RT64_INTERPOLATE_RECT_SCROLLS
++                    // So does a rect the frames between draw between where the game frame before drew it and where this
++                    // one does (rectMoves): the height is at least the bottom the frame before drew it to, inside its
++                    // scissor. A pass of rects alone has no viewport to go by: Mario Party 2 draws a minigame's title, as
++                    // its bubble rises in at the minigame's intro, in a pass of its own of one rect a letter, and with the
++                    // height at the letters' bottom in each game frame, the frames between cut their last rows off along
++                    // a straight line, where the letters' bottom had risen to.
++                    if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
++                        const std::vector<hlslpp::float4> &rectMoves = curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
++                        for (uint32_t p = 0; (p < fbPair.projectionCount) && !rectMoves.empty(); p++) {
++                            const Projection &proj = fbPair.projections[p];
++                            for (uint32_t d = 0; d < proj.gameCallCount; d++) {
++                                const DrawCall &call = proj.gameCalls[d].callDesc;
++                                if ((call.callIndex >= rectMoves.size()) || call.scissorRect.isNull()) {
++                                    continue;
++                                }
++
++                                const float moveBottom = rectMoves[call.callIndex].w;
++                                if (moveBottom <= 0.0f) {
++                                    continue;
++                                }
++
++                                const int32_t bottomBefore = int32_t(std::ceil(float(call.rect.lry) / 4.0f + moveBottom));
++                                const int32_t drawnBefore = std::min(bottomBefore, call.scissorRect.bottom(true));
++                                nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, drawnBefore)));
++                            }
++                        }
++                    }
++#               endif
++
+                     // When the target is much bigger than the reference height, we reduce the resolution scaling (but clamped to 1.0).
+                     const uint32_t heightThreshold = (workload.viFbSize[1] > 0) ? ((workload.viFbSize[1] * 3) / 2) : 360;
+                     uint32_t downsampleMultiplier = workloadConfig.downsampleMultiplier;
+@@ -704,8 +1054,10 @@ namespace RT64 {
+                         colorFb->readHeight = 0;
+                     }
+ 
+-                    // Set up the dummy target used for rendering the depth if no depth framebuffer is active.
++                    // Set up the dummy target used for rendering the depth if no depth framebuffer is active. WebGPU's
++                    // is one of its color target's size, got as it draws (DummyDepthTargets).
+                     if (depthFb == nullptr) {
++#                   if !RT64_WGSL
+                         if (dummyDepthTarget == nullptr) {
+                             dummyDepthTarget = std::make_unique<RenderTarget>(0, Framebuffer::Type::Depth, targetManager.multisampling, targetManager.usesHDR);
+                             dummyDepthTarget->setupDepth(ext.workloadGraphicsWorker, rtWidth, rtHeight);
+@@ -718,6 +1070,7 @@ namespace RT64 {
+                         if (colorTarget != nullptr) {
+                             colorDepthPairs.emplace_back(colorTarget, dummyDepthTarget.get());
+                         }
++#                   endif
+                     }
+                     else if (depthTarget != nullptr) {
+                         if (colorTarget != nullptr) {
+@@ -742,6 +1095,10 @@ namespace RT64 {
+                 }
+             }
+ 
++#       if RT64_WGSL
++            RenderTarget::matchColorToDepthTargets(ext.workloadGraphicsWorker, colorDepthPairs, resizedTargets);
++#       endif
++
+             for (RenderTarget *renderTarget : resizedTargets) {
+                 renderFramebufferManager->destroyAllWithRenderTarget(renderTarget);
+             }
+@@ -760,6 +1117,9 @@ namespace RT64 {
+             for (uint32_t f = 0; f < fbPairCount; f++) {
+                 const FramebufferPair &fbPair = workload.fbPairs[f];
+                 fbManager.performDiscards(fbPair.startFbDiscards);
++#           if RT64_FREE_DISCARDED_TARGETS
++                targetManager.discard(fbPair.startFbDiscards, workload.submissionFrame);
++#           endif
+             }
+             
+             // Add all framebuffer pairs to the framebuffer renderer and setup the operations.
+@@ -776,7 +1136,12 @@ namespace RT64 {
+             for (uint32_t f = 0; f < fbPairCount; f++) {
+                 const FramebufferPair &fbPair = workload.fbPairs[f];
+                 if (getTargetsFromPair(f)) {
+-                    RenderFramebufferStorage &fbStorage = renderFramebufferManager->get(fbKey, colorTarget, (depthTarget != nullptr) ? depthTarget : dummyDepthTarget.get());
++#               if RT64_WGSL
++                    RenderTarget *pairDepthTarget = (depthTarget != nullptr) ? depthTarget : dummyDepthTargets.get(ext.workloadGraphicsWorker, colorTarget, workload.submissionFrame);
++#               else
++                    RenderTarget *pairDepthTarget = (depthTarget != nullptr) ? depthTarget : dummyDepthTarget.get();
++#               endif
++                    RenderFramebufferStorage &fbStorage = renderFramebufferManager->get(fbKey, colorTarget, pairDepthTarget);
+                     FramebufferRenderer::DrawParams drawParams;
+                     drawParams.worker = ext.workloadGraphicsWorker;
+                     drawParams.fbStorage = &fbStorage;
+@@ -797,10 +1162,15 @@ namespace RT64 {
+                     drawParams.submissionFrame = workload.submissionFrame;
+                     drawParams.deltaTimeMs = deltaTimeMs;
+                     static const bool uberOnlyEnv = (std::getenv("BT_RT64_UBERONLY") != nullptr); // A/B: every draw through the ubershader
+-                    drawParams.ubershadersOnly = ubershadersOnly || uberOnlyEnv;
++                    drawParams.ubershadersOnly = ubershadersOnly || uberOnlyEnv || workload.extended.pipelineWarmUp;
++                    drawParams.drawsNothing = workload.extended.pipelineWarmUp;
+                     drawParams.postBlendNoise = workloadConfig.postBlendNoise;
+                     drawParams.postBlendNoiseNegative = workloadConfig.postBlendNoiseNegative;
+                     drawParams.maxGameCall = std::min(gameCallCountMax - gameCallCursor, fbPair.gameCallCount);
++                    if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
++                        drawParams.rectMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
++                        drawParams.curFrameWeight = curFrameWeight;
++                    }
+                     framebufferRenderer->addFramebuffer(drawParams);
+                 }
+                 
+@@ -863,7 +1233,7 @@ namespace RT64 {
+             ext.workloadGraphicsWorker->commandList->begin();
+             ext.workloadGraphicsWorker->commandList->resetQueryPool(queryPool.get(), 0, 2);
+             ext.workloadGraphicsWorker->commandList->writeTimestamp(queryPool.get(), 0);
+-            framebufferRenderer->endFramebuffers(ext.workloadGraphicsWorker, &workload.drawBuffers, &workload.outputBuffers, workloadConfig.raytracingEnabled);
++            framebufferRenderer->endFramebuffers(ext.workloadGraphicsWorker, &workload.drawBuffers, &workload.outputBuffers, workload.drawData.gpuTiles, workload.drawData.rdpTiles, workloadConfig.raytracingEnabled);
+             framebufferRenderer->recordSetup(ext.workloadGraphicsWorker, bufferUploaders, processRSP ? rspProcessor.get() : nullptr, processWorldVertices ? vertexProcessor.get() : nullptr, &workload.outputBuffers, workloadConfig.raytracingEnabled);
+             
+             // Record all framebuffer pairs.
+@@ -1023,7 +1393,7 @@ namespace RT64 {
+                     }
+ 
+                     // Do the resolve if using MSAA while target override is active and we're on the correct framebuffer pair index.
+-                    if (usingMSAA && (overrideTarget != nullptr) && ((uint32_t)overrideTargetFbPairIndex == f)) {
++                    if (usingMSAA && (overrideTarget != nullptr) && (w == overrideTargetWorkload) && ((uint32_t)overrideTargetFbPairIndex == f)) {
+                         overrideTarget->resize(ext.workloadGraphicsWorker, colorTarget->width, colorTarget->height);
+                         overrideTarget->resolveFromTarget(ext.workloadGraphicsWorker, colorTarget, ext.shaderLibrary);
+                     }
+@@ -1059,15 +1429,30 @@ namespace RT64 {
+             framebufferRenderer->waitForUploaders();
+             ext.workloadGraphicsWorker->execute();
+             ext.workloadGraphicsWorker->wait();
++
++#       if RT64_WGSL
++            dummyDepthTargets.freeUnused(workload.submissionFrame, renderFramebufferManager.get());
++#       endif
++
+             workerMutex.unlock();
+ 
+             // Update the GPU profiler with the results from the timestamps of the frame.
++#       if !defined(__EMSCRIPTEN__)
++            // Not on WebGPU, which has no timestamps (plume's queries there do nothing and read zeros), and where behind
++            // plume's device thread each of the two calls waits for a round trip to the page's thread after every workload.
+             queryPool->queryResults();
+             const uint64_t *frameTimestamps = queryPool->getResults();
+             rendererGPUProfiler.log(double(frameTimestamps[1] - frameTimestamps[0]) / 1000000.0);
++#       endif
+ 
+             // Indicate to the texture cache it's safe to delete the textures if no locks are active.
+             ext.textureCache->decrementLock();
++
++#       if RT64_FREE_DISCARDED_TARGETS
++            // Free the discarded targets no workload asked for again in as many workloads as the texture cache keeps
++            // a texture nothing used, long after any workload or present that could still hold one.
++            targetManager.freeDiscarded(workload.submissionFrame, WORKLOAD_QUEUE_SIZE * 32, renderFramebufferManager.get());
++#       endif
+         }
+ 
+         if ((overrideTarget != nullptr) && !usingMSAA) {
+@@ -1095,6 +1480,28 @@ namespace RT64 {
+         workloadIdCondition.notify_all();
+     }
+ 
++    bool WorkloadQueue::isWorkloadDone(uint64_t id) {
++        const std::scoped_lock lock(workloadIdMutex);
++        return (id <= workloadId);
++    }
++
++    // Waits, for at most timeout, until the frame the workload thread is drawing has its first display frame drawn, if it
++    // is newer than shownWorkloadId and hasn't yet. Whether there was such a frame (PresentQueue::threadPresent()'s
++    // caller says why it waits).
++    bool WorkloadQueue::waitForDrawingFrame(uint64_t shownWorkloadId, std::chrono::microseconds timeout) {
++        std::unique_lock<std::mutex> workloadLock(workloadIdMutex);
++        const uint64_t drawingId = drawingWorkloadId;
++        if ((drawingId <= shownWorkloadId) || (drawingId <= workloadId)) {
++            return false;
++        }
++
++        workloadIdCondition.wait_for(workloadLock, timeout, [&]() {
++            return (workloadId >= drawingId) || !threadsRunning;
++        });
++
++        return true;
++    }
++
+     void WorkloadQueue::renderThreadLoop() {
+         Thread::setCurrentThreadName("RT64 Workload");
+ 
+@@ -1109,56 +1516,233 @@ namespace RT64 {
+         uint32_t displayRateForTicks = 0;
+         int processCursor = -1;
+         bool frameReduction = false;
++        uint32_t frameWorkloadCount = 0;
++#   if RT64_GAME_FRAME_WORKLOADS
++        // A frame that ended as soon as it was drawn (GameFrameEnd::Drawn) whose rest comes as the frame after it (frameRest)
++        // is drawn again with its rest, as one frame (mergeRest): the first workload of each of the last two frames drawn,
++        // the ticks as they were before the last one, and whether the frame drawn ended so (the writer is then kept short
++        // of the frame before it, which a frame drawn again is matched against).
++        int lastFrameCursor = -1;
++        int frameBeforeCursor = -1;
++        bool lastFrameDrawnEnd = false;
++        bool mergeRest = false;
++        bool keepFrameBefore = false;
++        int64_t lastFrameLogicalTicks = 0;
++        int64_t lastFrameDisplayTicks = 0;
++        bool lastFrameReduction = false;
++#   endif
+         while (threadsRunning) {
+             {
++                // With RT64_GAME_FRAME_WORKLOADS the workloads of a game frame are drawn together once it has ended
++                // (endedGameFrame()): matched against the frame before as a whole, and each drawn again for every
++                // interpolated frame. Otherwise each workload is a frame, and a frame drawn in several matched nothing
++                // and wasn't interpolated, or each workload's interpolated frames drew only its own part over the last
++                // state of the workloads before it.
+                 std::unique_lock<std::mutex> cursorLock(cursorMutex);
++#           if RT64_GAME_FRAME_WORKLOADS
++                // Woken by a new workload or a wait, and while a frame is held (endedGameFrame()) by its limit too.
++                GameFrameEnd frameEnd = GameFrameEnd::Wait;
++                while (threadsRunning) {
++                    frameWorkloadCount = endedGameFrame(threadCursor, frameEnd);
++                    if (frameWorkloadCount > 0) {
++                        break;
++                    }
++
++                    cursorCondition.wait_for(cursorLock, std::chrono::milliseconds(2));
++                }
++#           else
+                 cursorCondition.wait(cursorLock, [&]() {
+-                    return (writeCursor != threadCursor) || !threadsRunning;
++                    frameWorkloadCount = (writeCursor != threadCursor) ? 1 : 0;
++                    return (frameWorkloadCount > 0) || !threadsRunning;
+                 });
++#           endif
+ 
+                 if (threadsRunning) {
++#               if RT64_GAME_FRAME_WORKLOADS
++                    if (frameLog) {
++                        logGameFrame(threadCursor, frameWorkloadCount, frameEnd);
++                    }
++
++                    // A frame after one cut short that draws to the same framebuffer the VI shows is the rest of it, and the
++                    // two count as one game frame, if that framebuffer isn't the game frame before's: a game that draws each
++                    // frame into the one framebuffer would add up every frame cut at a wait. Counted alone, the rest set how
++                    // many the next frame needed before a wait could end it: Mario Party 2's page, whose present of a frame
++                    // waits on the next frame's first workload, drew Tile Driver's frames in two from the first one cut,
++                    // the cut at the frame before's count and each half the next one's, its boxes and PAUSE window missing
++                    // every other frame.
++                    uint32_t drawnCount = 0;
++                    uint32_t shownFbAddress = 0;
++                    for (uint32_t i = 0; i < frameWorkloadCount; i++) {
++                        const Workload &frameWorkload = workloads[(threadCursor + i) % workloads.size()];
++                        drawnCount += (frameWorkload.fbPairCount > 0) ? 1 : 0;
++                        shownFbAddress = frameWorkload.drawsShown ? frameWorkload.shownFbAddress : shownFbAddress;
++
++                        // Whether the game ends its frames with a workload that draws nothing (emptyEndedFrames): one that
++                        // draws nothing right after one that draws the framebuffer the VI shows counts a frame so ended, and
++                        // one that draws that framebuffer again after it, or another with none between, starts the count
++                        // over.
++                        if (frameWorkload.fbPairCount == 0) {
++                            if ((lastShownDrawn != 0) && !emptyAfterShown) {
++                                emptyAfterShown = true;
++                                emptyEndedFrames = std::min(emptyEndedFrames + 1, EmptyEndedFrames);
++                            }
++                        }
++                        else if (frameWorkload.drawsShown) {
++                            const bool sameShown = (frameWorkload.shownFbAddress == lastShownDrawn);
++                            if ((lastShownDrawn != 0) && (emptyAfterShown == sameShown)) {
++                                emptyEndedFrames = 0;
++                            }
++
++                            lastShownDrawn = frameWorkload.shownFbAddress;
++                            emptyAfterShown = false;
++                        }
++                    }
++
++                    const bool frameRest = lastFrameCut && (shownFbAddress != 0) && (shownFbAddress == lastFrameShownFbAddress) &&
++                        (shownFbAddress != frameBeforeShownFbAddress);
++                    if (frameRest) {
++                        lastFrameDrawnCount += drawnCount;
++                    }
++                    else {
++                        lastFrameDrawnCount = drawnCount;
++                        frameBeforeShownFbAddress = lastFrameShownFbAddress;
++                        lastFrameShownFbAddress = shownFbAddress;
++                    }
++
++                    lastFrameCut = ((frameEnd == GameFrameEnd::Wait) || (frameEnd == GameFrameEnd::HeldLimit) || (frameEnd == GameFrameEnd::QueueFull) ||
++                        (frameEnd == GameFrameEnd::Drawn));
++                    lastFrameEndedNext = (frameEnd == GameFrameEnd::NextFrame) || (frameEnd == GameFrameEnd::Drawn);
++
++                    // The rest of a frame that ended once drawn, with no present queued between them (so none showed the
++                    // frame cut short), is drawn with the frame, as one: the frame's workloads are still there, as the
++                    // writer was kept short of the frame before it. Drawn alone, its rest was a game frame of its own,
++                    // matched against the frame cut short and interpolated on its own, and the frame cut short was never
++                    // shown: Mario Party 3's Frigid Bridges draws its four players' views in turn, the fourth's water
++                    // after its view, and a frame cut before that water, or before the fourth view, showed that quarter
++                    // black with the water drawn over it, or its water opaque, for a frame (Drawn's count above).
++                    const uint32_t queueSize = uint32_t(workloads.size());
++                    const uint32_t restCount = frameWorkloadCount;
++                    mergeRest = frameRest && lastFrameDrawnEnd && (lastFrameCursor >= 0) && (frameBeforeCursor >= 0) &&
++                        (workloads[(threadCursor + queueSize - 1) % queueSize].presentId == workloads[threadCursor].presentId);
++                    if (mergeRest) {
++                        const uint32_t cutCount = (uint32_t(threadCursor) + queueSize - uint32_t(lastFrameCursor)) % queueSize;
++                        if (frameLog) {
++                            fprintf(stderr, "MR from=%llu cut=%u rest=%u\n", (unsigned long long)(workloads[lastFrameCursor].workloadId), cutCount, restCount);
++                        }
++
++                        processCursor = lastFrameCursor;
++                        frameWorkloadCount = cutCount + restCount;
++                    }
++                    else {
++                        processCursor = threadCursor;
++                        frameBeforeCursor = lastFrameCursor;
++                        lastFrameCursor = threadCursor;
++                    }
++
++                    lastFrameDrawnEnd = (frameEnd == GameFrameEnd::Drawn);
++                    keepFrameBefore = lastFrameDrawnEnd;
++                    threadCursor = (threadCursor + restCount) % queueSize;
++#               else
+                     processCursor = threadCursor;
+-                    threadCursor = (threadCursor + 1) % workloads.size();
++                    threadCursor = (threadCursor + frameWorkloadCount) % workloads.size();
++#               endif
+                 }
+             }
+ 
+             if (processCursor >= 0) {
++                // The game waits for the prebuilt shaders (RasterShaderCache::startPrebuild()) here, past its first frame.
++                // The present queue counts the waits, to leave the burst of presents after one out of its pacing.
++                if (ext.rasterShaderCache->waitForPrebuild()) {
++                    ext.sharedResources->prebuildWaits++;
++                }
++
++#           if RT64_GAME_FRAME_WORKLOADS
++                // A frame drawn again with its rest takes the frame's place: its ticks as they were before it.
++                if (mergeRest) {
++                    logicalTicks = lastFrameLogicalTicks;
++                    displayTicks = lastFrameDisplayTicks;
++                    frameReduction = lastFrameReduction;
++                }
++                else {
++                    lastFrameLogicalTicks = logicalTicks;
++                    lastFrameDisplayTicks = displayTicks;
++                    lastFrameReduction = frameReduction;
++                }
++                // A frame drawn again with its rest (mergeRest) takes the frame's place, against the frame before it.
++                const bool advanceFrame = !mergeRest;
++#           else
++                const bool advanceFrame = true;
++#           endif
++
+                 std::unique_lock<std::mutex> threadLock(threadMutex);
+                 Workload &workload = workloads[processCursor];
++                const Workload &lastWorkload = workloads[(processCursor + frameWorkloadCount - 1) % workloads.size()];
+                 ext.presentQueue->waitForPresentId(workload.presentId);
+ 
+                 if (!threadsRunning) {
+                     continue;
+                 }
+ 
++                // Past the wait for the present before it, so a present after it can wait for it (waitForDrawingFrame()).
++                drawingWorkloadId = lastWorkload.workloadId;
++
+                 ElapsedTimer workloadTimer;
+                 workloadProfiler.start();
+-                threadConfigurationUpdate(workload.viFbSize, workloadConfig);
++                threadConfigurationUpdate(lastWorkload.viFbSize, lastWorkload.viPixelAspect, workloadConfig);
+ 
+                 // FIXME: This is a very hacky way to find out if we need to advance the frame if the workload was paused for the first time.
+                 if (!workload.paused || (!gameFrames[curFrameIndex].workloads.empty() && (gameFrames[curFrameIndex].workloads[0] != (uint32_t)processCursor))) {
+-                    prevFrameIndex = curFrameIndex;
+-                    curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
++                    if (advanceFrame) {
++                        prevFrameIndex = curFrameIndex;
++                        curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
++                    }
+                 }
+-                
+-                // TODO: The frame detection needs to be more elaborate than just matching one workload to one frame.
++
+                 GameFrame &curFrame = gameFrames[curFrameIndex];
+                 const GameFrame &prevFrame = gameFrames[prevFrameIndex];
+-                uint32_t workloadIndex = processCursor;
+-                curFrame.set(*this, &workloadIndex, 1);
++                thread_local std::vector<uint32_t> workloadIndices;
++                workloadIndices.clear();
++                for (uint32_t w = 0; w < frameWorkloadCount; w++) {
++                    workloadIndices.emplace_back(uint32_t((processCursor + w) % workloads.size()));
++                }
++
++                curFrame.set(*this, workloadIndices.data(), frameWorkloadCount);
+ 
+-                // Detect the color image to interpolate for this workload.
++                // Detect the color image to interpolate for this frame: the last one its workloads draw that can be.
+                 RenderTargetKey interpolationTargetKey;
++                uint32_t interpolationTargetWorkload = 0;
+                 int32_t interpolationTargetFbPairIndex = -1;
++                // The color images go to the present queue (colorImageAddressVector) once the frame's first display frame is
++                // drawn, below, not here: a present that took them now chose a framebuffer this frame is about to draw, which
++                // the presentation's SkipBuffering shows, and read it while this thread drew it. Turok 2's map, drawn in the
++                // frame's second workload after the level, was missing from 3-10% of the frames shown while it was open.
++                thread_local std::vector<uint32_t> frameColorImages;
++
++                // The framebuffer the frame shows: the last one its workloads draw that the VI has shown. It alone is the
++                // frame's interpolation target where it is one, not an earlier color image of the frame's, which may be
++                // another framebuffer the VI shows that the game draws a picture of its own into first. Mario Golf, as a
++                // putt's aim turns, draws the course alone into the framebuffer it showed two frames before, then the whole
++                // picture into a third. That one's interpolationEnabled was off (no present had shown it of late) and the
++                // course alone's on, so the frame and the one drawn after it were drawn from the course alone, without the
++                // golfer, the HUD or the aim's grid. The present's SkipBuffering shows it too (colorImageShownAddress).
++                uint32_t frameShownAddress = 0;
++#               if RT64_GAME_FRAME_WORKLOADS
++                for (uint32_t w = 0; w < frameWorkloadCount; w++) {
++                    const Workload &frameWorkload = workloads[workloadIndices[w]];
++                    frameShownAddress = frameWorkload.drawsShown ? frameWorkload.shownFbAddress : frameShownAddress;
++                }
++#               endif
++
+                 {
+                     std::scoped_lock<std::mutex> managerLock(ext.sharedResources->managerMutex);
+                     FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
+-                    std::vector<uint32_t> &colorVector = ext.sharedResources->colorImageAddressVector;
++                    std::vector<uint32_t> &colorVector = frameColorImages;
+                     std::unordered_set<uint32_t> &colorSet = ext.sharedResources->colorImageAddressSet;
+                     colorVector.clear();
+                     colorSet.clear();
+-                    for (int32_t f = workload.fbPairCount - 1; f >= 0; f--) {
+-                        const FramebufferPair &fbPair = workload.fbPairs[f];
++                    for (int32_t w = int32_t(frameWorkloadCount) - 1; w >= 0; w--)
++                    for (int32_t f = int32_t(workloads[workloadIndices[w]].fbPairCount) - 1; f >= 0; f--) {
++                        const FramebufferPair &fbPair = workloads[workloadIndices[w]].fbPairs[f];
+                         bool interpolationCandidate = fbPair.earlyPresentCandidate();
+                         if (fbPair.drawColorRect.isEmpty()) {
+                             continue;
+@@ -1180,12 +1764,17 @@ namespace RT64 {
+                             continue;
+                         }
+ 
++                        if ((frameShownAddress != 0) && (colorImg.address != frameShownAddress)) {
++                            continue;
++                        }
++
+                         Framebuffer *interpolationFb = fbManager.find(colorImg.address);
+                         if ((interpolationFb != nullptr) && interpolationFb->interpolationEnabled) {
+                             interpolationTargetKey.fbType = Framebuffer::Type::Color;
+                             interpolationTargetKey.address = fbPair.colorImage.address;
+                             interpolationTargetKey.siz = fbPair.colorImage.siz;
+                             interpolationTargetKey.width = fbPair.colorImage.width;
++                            interpolationTargetWorkload = uint32_t(w);
+                             interpolationTargetFbPairIndex = f;
+                         }
+                     }
+@@ -1200,6 +1789,11 @@ namespace RT64 {
+                 bool tileInterpolationUsed = false;
+                 bool lookAtInterpolationUsed = false;
+                 if (requiresFrameMatching) {
++#               if RT64_GAME_FRAME_WORKLOADS
++                    // The frame's rate is its last workload's (the first one's pause is the same: a paused workload is a frame
++                    // of its own). Named as upstream's lines below name it, which a recomp's own rt64 patch may change.
++                    const Workload &workload = lastWorkload;
++#               endif
+                     matchingProfiler.reset();
+                     matchingProfiler.start();
+                     curFrame.match(ext.workloadGraphicsWorker, *this, prevFrame, ext.workloadVelocityUploader, velocityUploaderUsed, tileInterpolationUsed, lookAtInterpolationUsed);
+@@ -1208,6 +1802,16 @@ namespace RT64 {
+ 
+                     const bool displayRateAboveOriginal = (workload.viOriginalRate > 0) && (workloadConfig.targetRate > workload.viOriginalRate);
+                     generateInterpolatedFrames = !workload.paused && displayRateAboveOriginal && !interpolationTargetKey.isEmpty();
++#               if defined(__EMSCRIPTEN__)
++                    // A hidden page presents nothing (PresentQueue::threadLoop()), so nothing holds this thread to the presents
++                    // in flight, and the frames interpolated for presents that are skipped went to the GPU all the same, one per
++                    // slot of the display's rate. Firefox takes whatever a page submits, and on a busy GPU its GPU process queued
++                    // them: Mario Party 1-3's pages, uncapped at 3840x2000 (6 frames a game frame) on an RTX 2070 kept 84-97%
++                    // busy by other work, grew it from 2.1 GB to 9-11 GB while hidden 30 s and drew 0-7 frames a second for
++                    // 25-60 s after they were shown, and Rush 2049's grew to 25.6 GB until WebGPU ran out of memory. So a
++                    // hidden page draws its game's frames only, as at its original rate.
++                    generateInterpolatedFrames = generateInterpolatedFrames && !ext.presentQueue->ext.swapChain->isHidden();
++#               endif
+ 
+                     // Banjo-Tooie port: a change of the ORIGINAL rate no longer resets the ticks. They are counted
+                     // in a unit that does not depend on it (see kDisplayFrameTicks), so the carried fraction of a
+@@ -1232,7 +1836,7 @@ namespace RT64 {
+                 // frame at the original rate is targetRate / viOriginalRate display frames.
+                 int64_t logicalFrameTicks = kDisplayFrameTicks;
+                 if (generateInterpolatedFrames) {
+-                    logicalFrameTicks = (int64_t(workloadConfig.targetRate) * kDisplayFrameTicks) / workload.viOriginalRate;
++                    logicalFrameTicks = (int64_t(workloadConfig.targetRate) * kDisplayFrameTicks) / lastWorkload.viOriginalRate;
+                     logicalTicks += logicalFrameTicks;
+                     displayFrames = uint32_t((logicalTicks - displayTicks) / kDisplayFrameTicks);
+                     deltaTimeMs = 1.0f / float(workloadConfig.targetRate);
+@@ -1259,7 +1863,7 @@ namespace RT64 {
+                         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - statStart).count();
+                         if (seconds >= 1.0) {
+                             std::fprintf(stderr, "[rt64fps] logical=%.1f/s display=%.1f/s rate=%u target=%u vertex_interpolated=%u\n",
+-                                statLogical / seconds, statDisplay / seconds, workload.viOriginalRate, workloadConfig.targetRate,
++                                statLogical / seconds, statDisplay / seconds, lastWorkload.viOriginalRate, workloadConfig.targetRate,
+                                 g_bt_rt64_vertex_interpolated.exchange(0, std::memory_order_relaxed));
+                             statLogical = 0;
+                             statDisplay = 0;
+@@ -1267,16 +1871,19 @@ namespace RT64 {
+                         }
+                     }
+                 }
+-                else if (workload.viOriginalRate > 0) {
+-                    deltaTimeMs = 1.0f / float(workload.viOriginalRate);
++                else if (lastWorkload.viOriginalRate > 0) {
++                    deltaTimeMs = 1.0f / float(lastWorkload.viOriginalRate);
+                 }
+ 
+-                ext.sharedResources->viOriginalRate = workload.viOriginalRate;
++                ext.sharedResources->viOriginalRate = lastWorkload.viOriginalRate;
+                 
+                 // Get the current and previous set of frame counters. The other set can be in use by the present queue. Skip if no new present event has arrived before this workload event.
+                 InterpolatedFrameCounters &prevFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
+                 const bool useDifferentCounters = (lastPresentId != workload.presentId);
+                 if (useDifferentCounters) {
++#               if RT64_GAME_FRAME_WORKLOADS
++                    std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++#               endif
+                     ext.sharedResources->interpolatedFramesIndex = ext.sharedResources->interpolatedFramesIndex ^ 1;
+                     lastPresentId = workload.presentId;
+                 }
+@@ -1290,17 +1897,41 @@ namespace RT64 {
+                 }
+ 
+                 InterpolatedFrameCounters &curFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
++#           if RT64_GAME_FRAME_WORKLOADS
++                // Not while a present holds them (InterpolatedFrameCounters::inUse): the frame it shows has ended, so it does.
++                std::unique_lock<std::mutex> curInterpolatedLock(ext.sharedResources->interpolatedMutex);
++                ext.sharedResources->interpolatedCondition.wait(curInterpolatedLock, [&]() {
++                    return !curFrameCounters.inUse || !threadsRunning;
++                });
++#           endif
+                 curFrameCounters.skipped = false;
+                 curFrameCounters.presented = 0;
++                curFrameCounters.shown = false;
+                 curFrameCounters.available = 0;
+                 curFrameCounters.count = displayFrames;
++                curFrameCounters.workloadId = lastWorkload.workloadId;
++                curFrameCounters.interpolationAddress = interpolationTargetKey.address;
++#           if RT64_GAME_FRAME_WORKLOADS
++                curInterpolatedLock.unlock();
++#           endif
+ 
+                 // Create as many render targets as required to store the interpolated targets.
+                 auto &interpolatedTargets = ext.sharedResources->interpolatedColorTargets;
+                 const bool usingMSAA = (ext.sharedResources->renderTargetManager.multisampling.sampleCount > 1);
+                 const bool usesHDR = ext.sharedResources->renderTargetManager.usesHDR;
+                 uint32_t requiredFrames = (usingMSAA && generateInterpolatedFrames) ? displayFrames : (displayFrames - 1);
++#           if defined(__EMSCRIPTEN__)
++                // At most InterpolatedTargetSlots targets, used in turn: a frame past them waits for the frame drawn into its
++                // target to be presented. RT64 keeps a target for every display frame of a game frame and never frees one,
++                // so a page held as many as the slowest game frame of the visit took display frames: GoldenEye's targets
++                // are 5702x2970 (68 MB) at a 3840x2000 canvas, and ?uncapped (360 Hz) in Dam at ~8 fps kept 42 of them,
++                // 2.8 GB, until Firefox's device ran out of memory. At 60 Hz a game frame takes more only below 7.5 fps.
++                requiredFrames = std::min(requiredFrames, InterpolatedTargetSlots);
++#           endif
+                 if ((requiredFrames > 0) && (interpolatedTargets.size() < requiredFrames)) {
++                    // The present thread indexes this vector under the lock while it shows the previous game frame's
++                    // targets, and growing it can move every element.
++                    std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                     uint32_t previousSize = uint32_t(interpolatedTargets.size());
+                     interpolatedTargets.resize(requiredFrames);
+                     for (uint32_t i = previousSize; i < requiredFrames; i++) {
+@@ -1308,7 +1939,7 @@ namespace RT64 {
+                     }
+                 }
+                 
+-                const int64_t originalTimeMicro = (workload.viOriginalRate > 0) ? (1000000 / workload.viOriginalRate) : 0;
++                const int64_t originalTimeMicro = (lastWorkload.viOriginalRate > 0) ? (1000000 / lastWorkload.viOriginalRate) : 0;
+                 const int64_t setupTimeMicro = workloadTimer.elapsedMicroseconds();
+                 const int64_t adjustedTimeWindowMicro = originalTimeMicro - setupTimeMicro;
+                 const int64_t maxTimePerFrameMicro = adjustedTimeWindowMicro / displayFrames;
+@@ -1316,6 +1947,27 @@ namespace RT64 {
+                 bool skipWorkloadNow = false;
+                 uint32_t targetIndex = 0;
+                 uint32_t framesRendered = 0;
++                // RT64_FRAME_DUMP's draws.bin: the game frame as it was paired, and below each frame drawn from it.
++                FrameDump *frameDump = FrameDump::get();
++                if (frameDump != nullptr) {
++                    frameDump->addGameFrame(*this, curFrame);
++                }
++
++                auto newerWorkloadQueued = [&]() {
++                    std::scoped_lock<std::mutex> cursorLock(cursorMutex);
++#               if RT64_GAME_FRAME_WORKLOADS
++                    // The next frame's first workloads alone (an offscreen pass) aren't a frame: these frames go on. Not
++                    // while the queue is full, though: the game waits for this frame before it queues another workload or
++                    // the present that shows this one, so no frame can end and a frame's interpolated frames past
++                    // InterpolatedTargetSlots would wait for presents that never come. A frame the queue ended when it
++                    // was full held every workload there was, and Mario Party 2's page stopped for good in its opening,
++                    // uncapped, with 8 of a frame's 12 drawn.
++                    GameFrameEnd nextEnd;
++                    return (endedGameFrame(threadCursor, nextEnd) > 0) ||(((writeCursor + 1) % int(workloads.size())) == barrierCursor);
++#               else
++                    return (writeCursor != threadCursor);
++#               endif
++                };
+                 int64_t renderTimeTotalMicro = 0;
+                 for (uint32_t frame = 0; (frame < displayFrames) && !skipWorkloadNow; frame++) {
+                     // Evaluate if this frame should be skipped. Measure the current time and compare it to what frame is estimated should be have been rendered by now.
+@@ -1339,15 +1991,48 @@ namespace RT64 {
+ 
+                         // Override the render target.
+                         if (usingMSAA || (frame > 0)) {
+-                            overrideTarget = interpolatedTargets[targetIndex].get();
+-                            overrideModifier = (targetIndex + 1);
++                            // The targets are used in turn when there are fewer than the frames (InterpolatedTargetSlots).
++                            const uint32_t targetSlots = uint32_t(interpolatedTargets.size());
++                            const uint32_t targetSlot = targetIndex % targetSlots;
++                            overrideTarget = interpolatedTargets[targetSlot].get();
++                            overrideModifier = (targetSlot + 1);
++
++#                       if defined(__EMSCRIPTEN__)
++                            if (targetIndex >= targetSlots) {
++                                // Wait until this workload's own frame drawn into the target has been presented, unless a newer
++                                // workload is waiting: then the rest of this one's frames are skipped, as they are after a frame.
++                                std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++                                while ((curFrameCounters.presented <= (targetIndex - targetSlots)) && !skipWorkloadNow) {
++                                    ext.sharedResources->interpolatedCondition.wait_for(interpolatedLock, std::chrono::milliseconds(5));
++                                    if (curFrameCounters.presented <= (targetIndex - targetSlots)) {
++                                        interpolatedLock.unlock();
++                                        skipWorkloadNow = newerWorkloadQueued();
++                                        interpolatedLock.lock();
++                                    }
++                                }
++
++                                if (skipWorkloadNow) {
++                                    curFrameCounters.skipped = true;
++                                    interpolatedLock.unlock();
++                                    displayTicks += lastWorkload.viOriginalRate * (displayFrames - (frame + 1));
++                                    ext.sharedResources->interpolatedCondition.notify_all();
++                                    continue;
++                                }
++                            }
++#                       endif
+ 
+-                            if (useDifferentCounters && (prevFrameCounters.available > 0) && (targetIndex < prevFrameCounters.available)) {
++                            if (useDifferentCounters && (prevFrameCounters.available > targetSlot)) {
+                                 // Wait until the target has finished presenting if the alternate frame counter (used by the present queue) is making use of this target.
++                                const uint32_t prevTargetIndex = targetSlot + ((prevFrameCounters.available - 1 - targetSlot) / targetSlots) * targetSlots;
+                                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
+-                                    frameReduction = frameReduction || (prevFrameCounters.presented <= targetIndex);
+-                                    return prevFrameCounters.presented > targetIndex;
++                                    frameReduction = frameReduction || (prevFrameCounters.presented <= prevTargetIndex);
++#                               if RT64_GAME_FRAME_WORKLOADS
++                                    // Only while a present holds them (InterpolatedFrameCounters::inUse).
++                                    return (prevFrameCounters.presented > prevTargetIndex) || !prevFrameCounters.inUse;
++#                               else
++                                    return prevFrameCounters.presented > prevTargetIndex;
++#                               endif
+                                 });
+                             }
+ 
+@@ -1355,7 +2040,7 @@ namespace RT64 {
+                         }
+                     }
+                     else if (workload.paused) {
+-                        curFrameWeight = workload.debuggerRenderer.interpolationWeight;
++                        curFrameWeight = lastWorkload.debuggerRenderer.interpolationWeight;
+                         prevFrameWeight = 1.0f - curFrameWeight;
+                     }
+                     else {
+@@ -1365,28 +2050,32 @@ namespace RT64 {
+ 
+                     const bool uploadExtras = (frame == 0) && workloadConfig.raytracingEnabled;
+                     if (uploadExtras) {
+-                        BufferUploader::Upload extrasUpload = { workload.drawData.extraParams.data(), { 0, workload.drawData.extraParams.size() }, sizeof(interop::ExtraParams), RenderBufferFlag::STORAGE, {}, &workload.drawBuffers.extraParamsBuffer };
+-                        ext.workloadExtrasUploader->submit(ext.workloadGraphicsWorker, { extrasUpload });
++                        std::vector<BufferUploader::Upload> extrasUploads;
++                        for (uint32_t workloadIndex : workloadIndices) {
++                            Workload &frameWorkload = workloads[workloadIndex];
++                            extrasUploads.push_back({ frameWorkload.drawData.extraParams.data(), { 0, frameWorkload.drawData.extraParams.size() }, sizeof(interop::ExtraParams), RenderBufferFlag::STORAGE, {}, &frameWorkload.drawBuffers.extraParamsBuffer });
++                        }
++
++                        ext.workloadExtrasUploader->submit(ext.workloadGraphicsWorker, extrasUploads);
+                     }
+ 
+                     int64_t renderTimeMicro = workloadTimer.elapsedMicroseconds();
+-                    threadRenderFrame(curFrame, prevFrame, workloadConfig, workload.debuggerRenderer, workload.debuggerCamera, curFrameWeight, prevFrameWeight, deltaTimeMs,
+-                        interpolationTargetKey, interpolationTargetFbPairIndex, overrideTarget, overrideModifier, velocityUploaderUsed, uploadExtras, tileInterpolationUsed, lookAtInterpolationUsed);
++                    threadRenderFrame(curFrame, prevFrame, workloadConfig, lastWorkload.debuggerRenderer, lastWorkload.debuggerCamera, curFrameWeight, prevFrameWeight, deltaTimeMs,
++                        interpolationTargetKey, interpolationTargetWorkload, interpolationTargetFbPairIndex, overrideTarget, overrideModifier, velocityUploaderUsed, uploadExtras, tileInterpolationUsed, lookAtInterpolationUsed);
+ 
+                     // Add total time the frame took to render.
+                     renderTimeTotalMicro += workloadTimer.elapsedMicroseconds() - renderTimeMicro;
+ 
+                     // After one frame is rendered, we indicate the workload has been processed so the present thread can start presenting frames as soon as it can.
+                     if (frame == 0) {
+-                        threadAdvanceWorkloadId(workload.workloadId);
++                        ext.sharedResources->colorImageAddressVector = frameColorImages;
++                        ext.sharedResources->colorImageShownAddress = frameShownAddress;
++                        threadAdvanceWorkloadId(lastWorkload.workloadId);
+                     }
+ 
+                     // For every additional frame, we increase the frames available and notify the present queue.
+                     if (generateInterpolatedFrames && (usingMSAA || (frame > 0))) {
+-                        {
+-                            std::scoped_lock<std::mutex> cursorLock(cursorMutex);
+-                            skipWorkloadNow = ((frame + 1) < displayFrames) && (writeCursor != threadCursor);
+-                        }
++                        skipWorkloadNow = ((frame + 1) < displayFrames) && newerWorkloadQueued();
+ 
+                         {
+                             std::scoped_lock<std::mutex> managerLock(ext.sharedResources->interpolatedMutex);
+@@ -1402,6 +2091,24 @@ namespace RT64 {
+                         ext.sharedResources->interpolatedCondition.notify_all();
+                     }
+ 
++#               if defined(__EMSCRIPTEN__)
++                    // The next interpolated frame isn't started while the game's next list is in its full sync
++                    // (SharedQueueResources::listInFullSync), for at most InterpolatedListWaitMs. Its waits for the
++                    // device thread (a readback of a sync to RAM or of the late copy, a buffer made as the draw data
++                    // grows) wait for every WebGPU call sent before them, and an interpolated frame redraws all of a
++                    // game frame's framebuffers, so the list waited for every one this loop drew meanwhile: Mario
++                    // Tennis' page, which syncs to RAM in each of its lists (its rt64 patch), uncapped at 360 Hz drew
++                    // 12-22 a game frame, and each list's full sync waited 30-90 ms behind them. That held its matches
++                    // at 11-16 game frames a second against their 30 (and the frames' rate, which the window above is
++                    // made of, fell with them), and its sound ran short. The frame drawn is presented meanwhile, and
++                    // this loop's own skips go on as they are, since the game forks' patches of RT64 change them: the
++                    // time check skips the next frame if it is late by then, and once one is drawn, the rest go if a
++                    // newer workload came.
++                    if (generateInterpolatedFrames && !skipWorkloadNow && ((frame + 1) < displayFrames)) {
++                        ext.sharedResources->waitForListGPUWaits(InterpolatedListWaitMs);
++                    }
++#               endif
++
+                     framesRendered++;
+                 }
+ 
+@@ -1417,8 +2124,45 @@ namespace RT64 {
+ 
+                 threadConfigurationValidate();
+ 
++#           if defined(__EMSCRIPTEN__)
++                // present-stats: every 5 s or so, how many game frames a second came and how many frames were drawn for them.
++                // A game slower than the rate it reports (viOriginalRate) is its own frames falling behind, on the CPU, where
++                // presents short of the display's rate can be either: Rush 2049's race on a phone reported 30 and came at
++                // 19-25, while RT64 drew 46 frames a second for them. The clock is read every 16th frame: on a phone each
++                // read is a trip out of wasm that costs.
++                if (ext.presentQueue->presentStats) {
++                    if ((statsGameFrames == 0) && (statsFramesDrawn == 0)) {
++                        statsStart = Timer::current();
++                    }
++
++                    statsGameFrames++;
++                    statsFramesDrawn += framesRendered;
++                    if ((statsGameFrames % 16) == 0) {
++                        const double seconds = Timer::deltaMicroseconds(statsStart, Timer::current()) / 1000000.0;
++                        if (seconds >= 5.0) {
++                            printf("RT64: %.1f game frames a second (the game reports %u), %.1f frames drawn for them\n", statsGameFrames / seconds,
++                                lastWorkload.viOriginalRate, statsFramesDrawn / seconds);
++                            statsGameFrames = 0;
++                            statsFramesDrawn = 0;
++                        }
++                    }
++                }
++#           endif
++
++                // The frame is the next one's frame before: the writer stops short of its first workload.
+                 if (!workload.paused) {
++#               if RT64_GAME_FRAME_WORKLOADS
++                    {
++                        // A frame that ended once drawn may be drawn again with its rest (mergeRest), against the frame
++                        // before it: the writer is kept short of that one's first workload too.
++                        std::scoped_lock<std::mutex> cursorLock(cursorMutex);
++                        barrierCursor = (keepFrameBefore && (frameBeforeCursor >= 0)) ? frameBeforeCursor : processCursor;
++                    }
++
++                    cursorCondition.notify_all();
++#               else
+                     threadAdvanceBarrier();
++#               endif
+                 }
+ 
+                 processCursor = -1;
+diff --git a/src/render/rt64_shader_library.cpp b/src/render/rt64_shader_library.cpp
+index ee86f09..fd412ed 100644
+--- a/src/render/rt64_shader_library.cpp
++++ b/src/render/rt64_shader_library.cpp
+@@ -4,55 +4,114 @@
+ 
+ #include "rt64_shader_library.h"
+ 
++#include "rt64_rsp_processor.h"
++#include "rt64_vertex_processor.h"
++
+ #include "common/rt64_common.h"
++#include "shared/rt64_depth_group_copy.h"
+ #include "shared/rt64_render_target_copy.h"
+ #include "shared/rt64_rsp_vertex_test_z.h"
+ 
+-#include "shaders/FbChangesClearCS.hlsl.spirv.h"
+-#include "shaders/FbChangesDrawColorPS.hlsl.spirv.h"
+-#include "shaders/FbChangesDrawDepthPS.hlsl.spirv.h"
+-#include "shaders/FbReadAnyChangesCS.hlsl.spirv.h"
+-#include "shaders/FbReadAnyFullCS.hlsl.spirv.h"
+-#include "shaders/FbReinterpretCS.hlsl.spirv.h"
+-#include "shaders/FbWriteColorCS.hlsl.spirv.h"
+-#include "shaders/FbWriteDepthCS.hlsl.spirv.h"
+-#include "shaders/FbWriteDepthCSMS.hlsl.spirv.h"
+-#include "shaders/GaussianFilterRGB3x3CS.hlsl.spirv.h"
+-#include "shaders/BoxFilterCS.hlsl.spirv.h"
+-#include "shaders/BicubicScalingCS.hlsl.spirv.h"
+-#include "shaders/HistogramAverageCS.hlsl.spirv.h"
+-#include "shaders/HistogramClearCS.hlsl.spirv.h"
+-#include "shaders/HistogramSetCS.hlsl.spirv.h"
+-#include "shaders/IdleCS.hlsl.spirv.h"
+-#include "shaders/LuminanceHistogramCS.hlsl.spirv.h"
+-#include "shaders/RSPModifyCS.hlsl.spirv.h"
+-#include "shaders/RSPProcessCS.hlsl.spirv.h"
+-#include "shaders/RSPSmoothNormalCS.hlsl.spirv.h"
+-#include "shaders/RSPVertexTestZCS.hlsl.spirv.h"
+-#include "shaders/RSPVertexTestZCSMS.hlsl.spirv.h"
+-#include "shaders/RSPWorldCS.hlsl.spirv.h"
+-#include "shaders/RtCopyColorToDepthPS.hlsl.spirv.h"
+-#include "shaders/RtCopyColorToDepth2XPS.hlsl.spirv.h"
+-#include "shaders/RtCopyColorToDepth4XPS.hlsl.spirv.h"
+-#include "shaders/RtCopyColorToDepth8XPS.hlsl.spirv.h"
+-#include "shaders/RtCopyDepthToColorPS.hlsl.spirv.h"
+-#include "shaders/RtCopyDepthToColor2XPS.hlsl.spirv.h"
+-#include "shaders/RtCopyDepthToColor4XPS.hlsl.spirv.h"
+-#include "shaders/RtCopyDepthToColor8XPS.hlsl.spirv.h"
+-#include "shaders/TextureCopyPS.hlsl.spirv.h"
+-#include "shaders/ShadowCompositePS.hlsl.spirv.h"
+-#include "shaders/TextureDecodeCS.hlsl.spirv.h"
+-#include "shaders/TextureResolveSamples2XPS.hlsl.spirv.h"
+-#include "shaders/TextureResolveSamples4XPS.hlsl.spirv.h"
+-#include "shaders/TextureResolveSamples8XPS.hlsl.spirv.h"
+-#include "shaders/VideoInterfacePSRegular.hlsl.spirv.h"
+-#include "shaders/VideoInterfacePSPixel.hlsl.spirv.h"
+-#include "shaders/FullScreenVS.hlsl.spirv.h"
+-#include "shaders/Im3DVS.hlsl.spirv.h"
+-#include "shaders/ComposePS.hlsl.spirv.h"
+-#include "shaders/DebugPS.hlsl.spirv.h"
+-#include "shaders/Im3DPS.hlsl.spirv.h"
+-#include "shaders/PostProcessPS.hlsl.spirv.h"
++#if defined(RT64_WGSL)
++#   include "shaders/FbChangesClearCS.hlsl.wgsl.h"
++#   include "shaders/FbChangesDrawColorPS.hlsl.wgsl.h"
++#   include "shaders/FbChangesDrawDepthPS.hlsl.wgsl.h"
++#   include "shaders/FbReadAnyChangesCS.hlsl.wgsl.h"
++#   include "shaders/FbReadAnyFullCS.hlsl.wgsl.h"
++#   include "shaders/FbReinterpretCS.hlsl.wgsl.h"
++#   include "shaders/FbWriteColorCS.hlsl.wgsl.h"
++#   include "shaders/FbWriteDepthCS.hlsl.wgsl.h"
++#   include "shaders/FbWriteDepthCSMS.hlsl.wgsl.h"
++#   include "shaders/GaussianFilterRGB3x3CS.hlsl.wgsl.h"
++#   include "shaders/BoxFilterCS.hlsl.wgsl.h"
++#   include "shaders/BicubicScalingCS.hlsl.wgsl.h"
++#   include "shaders/HistogramAverageCS.hlsl.wgsl.h"
++#   include "shaders/HistogramClearCS.hlsl.wgsl.h"
++#   include "shaders/HistogramSetCS.hlsl.wgsl.h"
++#   include "shaders/IdleCS.hlsl.wgsl.h"
++#   include "shaders/LuminanceHistogramCS.hlsl.wgsl.h"
++#   include "shaders/RSPModifyCS.hlsl.wgsl.h"
++#   include "shaders/RSPProcessCS.hlsl.wgsl.h"
++#   include "shaders/RSPSmoothNormalCS.hlsl.wgsl.h"
++#   include "shaders/RSPVertexTestZCS.hlsl.wgsl.h"
++#   include "shaders/RSPVertexTestZCSMS.hlsl.wgsl.h"
++#   include "shaders/RSPWorldCS.hlsl.wgsl.h"
++#   include "shaders/RtCopyColorToDepthPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyColorToDepth2XPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyColorToDepth4XPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyColorToDepth8XPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyDepthToColorPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyDepthToColor2XPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyDepthToColor4XPS.hlsl.wgsl.h"
++#   include "shaders/RtCopyDepthToColor8XPS.hlsl.wgsl.h"
++#   include "shaders/TextureCopyPS.hlsl.wgsl.h"
++#   include "shaders/ShadowCompositePS.hlsl.wgsl.h"
++#   include "shaders/TextureDecodeCS.hlsl.wgsl.h"
++#   include "shaders/TextureResolveSamples2XPS.hlsl.wgsl.h"
++#   include "shaders/TextureResolveSamples4XPS.hlsl.wgsl.h"
++#   include "shaders/TextureResolveSamples8XPS.hlsl.wgsl.h"
++#   include "shaders/VideoInterfacePSRegular.hlsl.wgsl.h"
++#   include "shaders/VideoInterfacePSPixel.hlsl.wgsl.h"
++#   include "shaders/FullScreenVS.hlsl.wgsl.h"
++#   include "shaders/Im3DVS.hlsl.wgsl.h"
++#   include "shaders/ComposePS.hlsl.wgsl.h"
++#   include "shaders/DebugPS.hlsl.wgsl.h"
++#   include "shaders/Im3DPS.hlsl.wgsl.h"
++#   include "shaders/PostProcessPS.hlsl.wgsl.h"
++#   include "shaders/DepthGroupCopyVS.hlsl.wgsl.h"
++#   include "shaders/DepthGroupCopyPS.hlsl.wgsl.h"
++#   include "shaders/DepthGroupCopyPSMS.hlsl.wgsl.h"
++#else
++#   include "shaders/FbChangesClearCS.hlsl.spirv.h"
++#   include "shaders/FbChangesDrawColorPS.hlsl.spirv.h"
++#   include "shaders/FbChangesDrawDepthPS.hlsl.spirv.h"
++#   include "shaders/FbReadAnyChangesCS.hlsl.spirv.h"
++#   include "shaders/FbReadAnyFullCS.hlsl.spirv.h"
++#   include "shaders/FbReinterpretCS.hlsl.spirv.h"
++#   include "shaders/FbWriteColorCS.hlsl.spirv.h"
++#   include "shaders/FbWriteDepthCS.hlsl.spirv.h"
++#   include "shaders/FbWriteDepthCSMS.hlsl.spirv.h"
++#   include "shaders/GaussianFilterRGB3x3CS.hlsl.spirv.h"
++#   include "shaders/BoxFilterCS.hlsl.spirv.h"
++#   include "shaders/BicubicScalingCS.hlsl.spirv.h"
++#   include "shaders/HistogramAverageCS.hlsl.spirv.h"
++#   include "shaders/HistogramClearCS.hlsl.spirv.h"
++#   include "shaders/HistogramSetCS.hlsl.spirv.h"
++#   include "shaders/IdleCS.hlsl.spirv.h"
++#   include "shaders/LuminanceHistogramCS.hlsl.spirv.h"
++#   include "shaders/RSPModifyCS.hlsl.spirv.h"
++#   include "shaders/RSPProcessCS.hlsl.spirv.h"
++#   include "shaders/RSPSmoothNormalCS.hlsl.spirv.h"
++#   include "shaders/RSPVertexTestZCS.hlsl.spirv.h"
++#   include "shaders/RSPVertexTestZCSMS.hlsl.spirv.h"
++#   include "shaders/RSPWorldCS.hlsl.spirv.h"
++#   include "shaders/RtCopyColorToDepthPS.hlsl.spirv.h"
++#   include "shaders/RtCopyColorToDepth2XPS.hlsl.spirv.h"
++#   include "shaders/RtCopyColorToDepth4XPS.hlsl.spirv.h"
++#   include "shaders/RtCopyColorToDepth8XPS.hlsl.spirv.h"
++#   include "shaders/RtCopyDepthToColorPS.hlsl.spirv.h"
++#   include "shaders/RtCopyDepthToColor2XPS.hlsl.spirv.h"
++#   include "shaders/RtCopyDepthToColor4XPS.hlsl.spirv.h"
++#   include "shaders/RtCopyDepthToColor8XPS.hlsl.spirv.h"
++#   include "shaders/TextureCopyPS.hlsl.spirv.h"
++#   include "shaders/ShadowCompositePS.hlsl.spirv.h"
++#   include "shaders/TextureDecodeCS.hlsl.spirv.h"
++#   include "shaders/TextureResolveSamples2XPS.hlsl.spirv.h"
++#   include "shaders/TextureResolveSamples4XPS.hlsl.spirv.h"
++#   include "shaders/TextureResolveSamples8XPS.hlsl.spirv.h"
++#   include "shaders/VideoInterfacePSRegular.hlsl.spirv.h"
++#   include "shaders/VideoInterfacePSPixel.hlsl.spirv.h"
++#   include "shaders/FullScreenVS.hlsl.spirv.h"
++#   include "shaders/Im3DVS.hlsl.spirv.h"
++#   include "shaders/ComposePS.hlsl.spirv.h"
++#   include "shaders/DebugPS.hlsl.spirv.h"
++#   include "shaders/DebugPSPerDraw.hlsl.spirv.h"
++#   include "shaders/Im3DPS.hlsl.spirv.h"
++#   include "shaders/PostProcessPS.hlsl.spirv.h"
++#   include "shaders/DepthGroupCopyVS.hlsl.spirv.h"
++#   include "shaders/DepthGroupCopyPS.hlsl.spirv.h"
++#   include "shaders/DepthGroupCopyPSMS.hlsl.spirv.h"
++#endif
+ 
+ #ifdef _WIN32
+ #   include "shaders/FbChangesClearCS.hlsl.dxil.h"
+@@ -100,6 +159,9 @@
+ #   include "shaders/DebugPS.hlsl.dxil.h"
+ #   include "shaders/Im3DPS.hlsl.dxil.h"
+ #   include "shaders/PostProcessPS.hlsl.dxil.h"
++#   include "shaders/DepthGroupCopyVS.hlsl.dxil.h"
++#   include "shaders/DepthGroupCopyPS.hlsl.dxil.h"
++#   include "shaders/DepthGroupCopyPSMS.hlsl.dxil.h"
+ #elif defined(__APPLE__)
+ #   include "shaders/FbChangesClearCS.hlsl.metal.h"
+ #   include "shaders/FbChangesDrawColorPS.hlsl.metal.h"
+@@ -146,6 +208,9 @@
+ #   include "shaders/DebugPS.hlsl.metal.h"
+ #   include "shaders/Im3DPS.hlsl.metal.h"
+ #   include "shaders/PostProcessPS.hlsl.metal.h"
++#   include "shaders/DepthGroupCopyVS.hlsl.metal.h"
++#   include "shaders/DepthGroupCopyPS.hlsl.metal.h"
++#   include "shaders/DepthGroupCopyPSMS.hlsl.metal.h"
+ #endif
+ 
+ #include "shared/rt64_fb_common.h"
+@@ -156,22 +221,30 @@
+ #include "rt64_descriptor_sets.h"
+ #include "rt64_render_target.h"
+ 
+-#ifdef _WIN32
+-#   define CREATE_SHADER_INPUTS(DXIL_BLOB, SPIRV_BLOB, MSL_BLOB, ENTRY_NAME, SHADER_FORMAT)\
+-        (SHADER_FORMAT == RenderShaderFormat::DXIL) ? DXIL_BLOB : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? SPIRV_BLOB : nullptr,\
+-        (SHADER_FORMAT == RenderShaderFormat::DXIL) ? sizeof(DXIL_BLOB) : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? sizeof(SPIRV_BLOB) : 0,\
++// The shader's blobs are <NAME>BlobDXIL, <NAME>BlobSPIRV, <NAME>BlobMSL and <NAME>BlobWGSL; a build has the formats its
++// platform can use, and a WGSL build (WebGPU) only that one.
++#if defined(RT64_WGSL)
++#   define CREATE_SHADER_INPUTS(NAME, ENTRY_NAME, SHADER_FORMAT)\
++        (SHADER_FORMAT == RenderShaderFormat::WGSL) ? NAME##BlobWGSL : nullptr,\
++        (SHADER_FORMAT == RenderShaderFormat::WGSL) ? sizeof(NAME##BlobWGSL) : 0,\
++        ENTRY_NAME,\
++        SHADER_FORMAT
++#elif defined(_WIN32)
++#   define CREATE_SHADER_INPUTS(NAME, ENTRY_NAME, SHADER_FORMAT)\
++        (SHADER_FORMAT == RenderShaderFormat::DXIL) ? NAME##BlobDXIL : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? NAME##BlobSPIRV : nullptr,\
++        (SHADER_FORMAT == RenderShaderFormat::DXIL) ? sizeof(NAME##BlobDXIL) : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? sizeof(NAME##BlobSPIRV) : 0,\
+         ENTRY_NAME,\
+         SHADER_FORMAT
+ #elif defined(__APPLE__)
+-#   define CREATE_SHADER_INPUTS(DXIL_BLOB, SPIRV_BLOB, MSL_BLOB, ENTRY_NAME, SHADER_FORMAT)\
+-        (SHADER_FORMAT == RenderShaderFormat::METAL) ? MSL_BLOB : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? SPIRV_BLOB : nullptr,\
+-        (SHADER_FORMAT == RenderShaderFormat::METAL) ? sizeof(MSL_BLOB) : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? sizeof(SPIRV_BLOB) : 0,\
++#   define CREATE_SHADER_INPUTS(NAME, ENTRY_NAME, SHADER_FORMAT)\
++        (SHADER_FORMAT == RenderShaderFormat::METAL) ? NAME##BlobMSL : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? NAME##BlobSPIRV : nullptr,\
++        (SHADER_FORMAT == RenderShaderFormat::METAL) ? sizeof(NAME##BlobMSL) : (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? sizeof(NAME##BlobSPIRV) : 0,\
+         ENTRY_NAME,\
+         SHADER_FORMAT
+ #else
+-#   define CREATE_SHADER_INPUTS(DXIL_BLOB, SPIRV_BLOB, MSL_BLOB, ENTRY_NAME, SHADER_FORMAT)\
+-        (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? SPIRV_BLOB : nullptr,\
+-        (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? sizeof(SPIRV_BLOB) : 0,\
++#   define CREATE_SHADER_INPUTS(NAME, ENTRY_NAME, SHADER_FORMAT)\
++        (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? NAME##BlobSPIRV : nullptr,\
++        (SHADER_FORMAT == RenderShaderFormat::SPIRV) ? sizeof(NAME##BlobSPIRV) : 0,\
+         ENTRY_NAME,\
+         SHADER_FORMAT
+ #endif
+@@ -197,7 +270,7 @@ namespace RT64 {
+         RenderPipelineLayoutBuilder layoutBuilder;
+ 
+         // Create shaders shared across all pipelines.
+-        std::unique_ptr<RenderShader> fullScreenVertexShader = device->createShader(CREATE_SHADER_INPUTS(FullScreenVSBlobDXIL, FullScreenVSBlobSPIRV, FullScreenVSBlobMSL, "VSMain", shaderFormat));
++        std::unique_ptr<RenderShader> fullScreenVertexShader = device->createShader(CREATE_SHADER_INPUTS(FullScreenVS, "VSMain", shaderFormat));
+         
+         auto fillSamplerSet = [&](SamplerSet &set, RenderFilter filter, bool anisotropyEnabled) {
+             RenderSamplerDesc samplerDesc;
+@@ -266,7 +339,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             bicubicScaling.pipelineLayout = layoutBuilder.create(device);
+             
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(BicubicScalingCSBlobDXIL, BicubicScalingCSBlobSPIRV, BicubicScalingCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(BicubicScalingCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(bicubicScaling.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             bicubicScaling.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -280,7 +353,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             boxFilter.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(BoxFilterCSBlobDXIL, BoxFilterCSBlobSPIRV, BoxFilterCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(BoxFilterCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(boxFilter.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             boxFilter.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -293,7 +366,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             compose.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(ComposePSBlobDXIL, ComposePSBlobSPIRV, ComposePSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(ComposePS, "PSMain", shaderFormat));
+             RenderGraphicsPipelineDesc pipelineDesc;
+             pipelineDesc.pipelineLayout = compose.pipelineLayout.get();
+             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::AlphaBlend();
+@@ -353,7 +426,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             idle.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(IdleCSBlobDXIL, IdleCSBlobSPIRV, IdleCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(IdleCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(idle.pipelineLayout.get(), computeShader.get(), 1, 1, 1);
+             idle.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -366,7 +439,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             fbChangesClear.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(FbChangesClearCSBlobDXIL, FbChangesClearCSBlobSPIRV, FbChangesClearCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(FbChangesClearCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(fbChangesClear.pipelineLayout.get(), computeShader.get(), 1, 1, 1);
+             fbChangesClear.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -383,10 +456,10 @@ namespace RT64 {
+             fbReadAnyChanges.pipelineLayout = layoutBuilder.create(device);
+             fbReadAnyFull.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> anyChangesShader = device->createShader(CREATE_SHADER_INPUTS(FbReadAnyChangesCSBlobDXIL, FbReadAnyChangesCSBlobSPIRV, FbReadAnyChangesCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> anyChangesShader = device->createShader(CREATE_SHADER_INPUTS(FbReadAnyChangesCS, "CSMain", shaderFormat));
+             fbReadAnyChanges.pipeline = device->createComputePipeline(RenderComputePipelineDesc(fbReadAnyChanges.pipelineLayout.get(), anyChangesShader.get(), 8, 8, 1));
+ 
+-            std::unique_ptr<RenderShader> fullShader = device->createShader(CREATE_SHADER_INPUTS(FbReadAnyFullCSBlobDXIL, FbReadAnyFullCSBlobSPIRV, FbReadAnyFullCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> fullShader = device->createShader(CREATE_SHADER_INPUTS(FbReadAnyFullCS, "CSMain", shaderFormat));
+             fbReadAnyFull.pipeline = device->createComputePipeline(RenderComputePipelineDesc(fbReadAnyFull.pipelineLayout.get(), fullShader.get(), 8, 8, 1));
+         }
+ 
+@@ -399,7 +472,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             fbReinterpret.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(FbReinterpretCSBlobDXIL, FbReinterpretCSBlobSPIRV, FbReinterpretCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(FbReinterpretCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(fbReinterpret.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             fbReinterpret.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -417,13 +490,13 @@ namespace RT64 {
+             fbWriteDepth.pipelineLayout = layoutBuilder.create(device);
+             fbWriteDepthMS.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> colorShader = device->createShader(CREATE_SHADER_INPUTS(FbWriteColorCSBlobDXIL, FbWriteColorCSBlobSPIRV, FbWriteColorCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> colorShader = device->createShader(CREATE_SHADER_INPUTS(FbWriteColorCS, "CSMain", shaderFormat));
+             fbWriteColor.pipeline = device->createComputePipeline(RenderComputePipelineDesc(fbWriteColor.pipelineLayout.get(), colorShader.get(), 8, 8, 1));
+ 
+-            std::unique_ptr<RenderShader> depthShader = device->createShader(CREATE_SHADER_INPUTS(FbWriteDepthCSBlobDXIL, FbWriteDepthCSBlobSPIRV, FbWriteDepthCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> depthShader = device->createShader(CREATE_SHADER_INPUTS(FbWriteDepthCS, "CSMain", shaderFormat));
+             fbWriteDepth.pipeline = device->createComputePipeline(RenderComputePipelineDesc(fbWriteDepth.pipelineLayout.get(), depthShader.get(), 8, 8, 1));
+ 
+-            std::unique_ptr<RenderShader> depthShaderMS = device->createShader(CREATE_SHADER_INPUTS(FbWriteDepthCSMSBlobDXIL, FbWriteDepthCSMSBlobSPIRV, FbWriteDepthCSMSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> depthShaderMS = device->createShader(CREATE_SHADER_INPUTS(FbWriteDepthCSMS, "CSMain", shaderFormat));
+             fbWriteDepthMS.pipeline = device->createComputePipeline(RenderComputePipelineDesc(fbWriteDepthMS.pipelineLayout.get(), depthShaderMS.get(), 8, 8, 1));
+         }
+ 
+@@ -436,7 +509,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             gaussianFilterRGB3x3.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(GaussianFilterRGB3x3CSBlobDXIL, GaussianFilterRGB3x3CSBlobSPIRV, GaussianFilterRGB3x3CSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(GaussianFilterRGB3x3CS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(gaussianFilterRGB3x3.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             gaussianFilterRGB3x3.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -450,7 +523,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             histogramAverage.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(HistogramAverageCSBlobDXIL, HistogramAverageCSBlobSPIRV, HistogramAverageCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(HistogramAverageCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(histogramAverage.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             histogramAverage.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -463,7 +536,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             histogramClear.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(HistogramClearCSBlobDXIL, HistogramClearCSBlobSPIRV, HistogramClearCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(HistogramClearCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(histogramClear.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             histogramClear.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -477,7 +550,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             histogramSet.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(HistogramSetCSBlobDXIL, HistogramSetCSBlobSPIRV, HistogramSetCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(HistogramSetCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(histogramSet.pipelineLayout.get(), computeShader.get(), 1, 1, 1);
+             histogramSet.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -491,7 +564,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             luminanceHistogram.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(LuminanceHistogramCSBlobDXIL, LuminanceHistogramCSBlobSPIRV, LuminanceHistogramCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(LuminanceHistogramCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(luminanceHistogram.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             luminanceHistogram.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -505,7 +578,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             rspModify.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPModifyCSBlobDXIL, RSPModifyCSBlobSPIRV, RSPModifyCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPModifyCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(rspModify.pipelineLayout.get(), computeShader.get(), 64, 1, 1);
+             rspModify.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -514,12 +587,12 @@ namespace RT64 {
+         {
+             RSPProcessDescriptorSet descriptorSet;
+             layoutBuilder.begin();
+-            layoutBuilder.addPushConstant(0, 0, sizeof(uint32_t) * 4, RenderShaderStageFlag::COMPUTE);
++            layoutBuilder.addPushConstant(0, 0, sizeof(RSPProcessor::ProcessCB), RenderShaderStageFlag::COMPUTE);
+             layoutBuilder.addDescriptorSet(descriptorSet);
+             layoutBuilder.end();
+             rspProcess.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPProcessCSBlobDXIL, RSPProcessCSBlobSPIRV, RSPProcessCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPProcessCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(rspProcess.pipelineLayout.get(), computeShader.get(), 64, 1, 1);
+             rspProcess.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -533,7 +606,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             rspSmoothNormal.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPSmoothNormalCSBlobDXIL, RSPSmoothNormalCSBlobSPIRV, RSPSmoothNormalCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPSmoothNormalCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(rspSmoothNormal.pipelineLayout.get(), computeShader.get(), 64, 1, 1);
+             rspSmoothNormal.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -542,12 +615,12 @@ namespace RT64 {
+         {
+             RSPWorldDescriptorSet descriptorSet;
+             layoutBuilder.begin();
+-            layoutBuilder.addPushConstant(0, 0, sizeof(uint32_t) * 4, RenderShaderStageFlag::COMPUTE);
++            layoutBuilder.addPushConstant(0, 0, sizeof(VertexProcessor::WorldCB), RenderShaderStageFlag::COMPUTE);
+             layoutBuilder.addDescriptorSet(descriptorSet);
+             layoutBuilder.end();
+             rspWorld.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPWorldCSBlobDXIL, RSPWorldCSBlobSPIRV, RSPWorldCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPWorldCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(rspWorld.pipelineLayout.get(), computeShader.get(), 64, 1, 1);
+             rspWorld.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+@@ -561,7 +634,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             textureCopy.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(TextureCopyPSBlobDXIL, TextureCopyPSBlobSPIRV, TextureCopyPSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(TextureCopyPS, "PSMain", shaderFormat));
+             RenderGraphicsPipelineDesc pipelineDesc;
+             pipelineDesc.pipelineLayout = textureCopy.pipelineLayout.get();
+             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+@@ -581,15 +654,15 @@ namespace RT64 {
+             layoutBuilder.end();
+             textureDecode.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(TextureDecodeCSBlobDXIL, TextureDecodeCSBlobSPIRV, TextureDecodeCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(TextureDecodeCS, "CSMain", shaderFormat));
+             RenderComputePipelineDesc pipelineDesc(textureDecode.pipelineLayout.get(), computeShader.get(), 8, 8, 1);
+             textureDecode.pipeline = device->createComputePipeline(pipelineDesc);
+         }
+ 
+         // Video Interface.
+         {
+-            std::unique_ptr<RenderShader> regularShader = device->createShader(CREATE_SHADER_INPUTS(VideoInterfacePSRegularBlobDXIL, VideoInterfacePSRegularBlobSPIRV, VideoInterfacePSRegularBlobMSL, "PSMain", shaderFormat));
+-            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(VideoInterfacePSPixelBlobDXIL, VideoInterfacePSPixelBlobSPIRV, VideoInterfacePSPixelBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> regularShader = device->createShader(CREATE_SHADER_INPUTS(VideoInterfacePSRegular, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(VideoInterfacePSPixel, "PSMain", shaderFormat));
+ 
+             VideoInterfaceDescriptorSet nearestDescriptorSet(samplerLibrary.nearest.borderBorder.get());
+             VideoInterfaceDescriptorSet linearDescriptorSet(samplerLibrary.linear.borderBorder.get());
+@@ -602,7 +675,7 @@ namespace RT64 {
+             RenderGraphicsPipelineDesc pipelineDesc;
+             pipelineDesc.vertexShader = fullScreenVertexShader.get();
+             pipelineDesc.pixelShader = regularShader.get();
+-            pipelineDesc.renderTargetFormat[0] = RenderFormat::B8G8R8A8_UNORM; // TODO: Use whatever format the swap chain was created with.
++            pipelineDesc.renderTargetFormat[0] = device->getCapabilities().preferredSwapChainFormat;
+             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+             pipelineDesc.renderTargetCount = 1;
+             pipelineDesc.pipelineLayout = videoInterfaceNearest.pipelineLayout.get();
+@@ -635,7 +708,7 @@ namespace RT64 {
+         RenderPipelineLayoutBuilder layoutBuilder;
+ 
+         // Create shaders shared across all pipelines.
+-        std::unique_ptr<RenderShader> fullScreenVertexShader = device->createShader(CREATE_SHADER_INPUTS(FullScreenVSBlobDXIL, FullScreenVSBlobSPIRV, FullScreenVSBlobMSL, "VSMain", shaderFormat));
++        std::unique_ptr<RenderShader> fullScreenVertexShader = device->createShader(CREATE_SHADER_INPUTS(FullScreenVS, "VSMain", shaderFormat));
+ 
+         // Select shader blobs based on sample count.
+         const void *TextureResolvePSBlob = nullptr;
+@@ -720,6 +793,41 @@ namespace RT64 {
+         }
+         else
+ #   endif
++#   if defined(RT64_WGSL)
++        if (shaderFormat == RenderShaderFormat::WGSL) {
++            RtCopyDepthToColorPSBlob = RtCopyDepthToColorPSBlobWGSL;
++            RtCopyDepthToColorPSBlobSize = std::size(RtCopyDepthToColorPSBlobWGSL);
++            RtCopyColorToDepthPSBlob = RtCopyColorToDepthPSBlobWGSL;
++            RtCopyColorToDepthPSBlobSize = std::size(RtCopyColorToDepthPSBlobWGSL);
++
++            switch (multisampling.sampleCount) {
++            case RenderSampleCount::COUNT_2:
++                TextureResolvePSBlob = TextureResolveSamples2XPSBlobWGSL;
++                TextureResolvePSBlobSize = std::size(TextureResolveSamples2XPSBlobWGSL);
++                RtCopyDepthToColorPSMSBlob = RtCopyDepthToColor2XPSBlobWGSL;
++                RtCopyDepthToColorPSMSBlobSize = std::size(RtCopyDepthToColor2XPSBlobWGSL);
++                RtCopyColorToDepthPSMSBlob = RtCopyColorToDepth2XPSBlobWGSL;
++                RtCopyColorToDepthPSMSBlobSize = std::size(RtCopyColorToDepth2XPSBlobWGSL);
++                break;
++            case RenderSampleCount::COUNT_4:
++                TextureResolvePSBlob = TextureResolveSamples4XPSBlobWGSL;
++                TextureResolvePSBlobSize = std::size(TextureResolveSamples4XPSBlobWGSL);
++                RtCopyDepthToColorPSMSBlob = RtCopyDepthToColor4XPSBlobWGSL;
++                RtCopyDepthToColorPSMSBlobSize = std::size(RtCopyDepthToColor4XPSBlobWGSL);
++                RtCopyColorToDepthPSMSBlob = RtCopyColorToDepth4XPSBlobWGSL;
++                RtCopyColorToDepthPSMSBlobSize = std::size(RtCopyColorToDepth4XPSBlobWGSL);
++                break;
++            case RenderSampleCount::COUNT_8:
++                TextureResolvePSBlob = TextureResolveSamples8XPSBlobWGSL;
++                TextureResolvePSBlobSize = std::size(TextureResolveSamples8XPSBlobWGSL);
++                RtCopyDepthToColorPSMSBlob = RtCopyDepthToColor8XPSBlobWGSL;
++                RtCopyDepthToColorPSMSBlobSize = std::size(RtCopyDepthToColor8XPSBlobWGSL);
++                RtCopyColorToDepthPSMSBlob = RtCopyColorToDepth8XPSBlobWGSL;
++                RtCopyColorToDepthPSMSBlobSize = std::size(RtCopyColorToDepth8XPSBlobWGSL);
++                break;
++            }
++        }
++#   else
+         if (shaderFormat == RenderShaderFormat::SPIRV) {
+             RtCopyDepthToColorPSBlob = RtCopyDepthToColorPSBlobSPIRV;
+             RtCopyDepthToColorPSBlobSize = std::size(RtCopyDepthToColorPSBlobSPIRV);
+@@ -753,6 +861,7 @@ namespace RT64 {
+                 break;
+             }
+         }
++#   endif
+         else {
+             assert(false && "Unknown shader format.");
+         }
+@@ -767,7 +876,7 @@ namespace RT64 {
+             fbChangesDrawColor.pipelineLayout = layoutBuilder.create(device);
+             fbChangesDrawDepth.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> colorShader = device->createShader(CREATE_SHADER_INPUTS(FbChangesDrawColorPSBlobDXIL, FbChangesDrawColorPSBlobSPIRV, FbChangesDrawColorPSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> colorShader = device->createShader(CREATE_SHADER_INPUTS(FbChangesDrawColorPS, "PSMain", shaderFormat));
+             RenderGraphicsPipelineDesc pipelineDesc;
+             pipelineDesc.pipelineLayout = fbChangesDrawColor.pipelineLayout.get();
+             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+@@ -778,13 +887,13 @@ namespace RT64 {
+             pipelineDesc.multisampling = multisampling;
+             fbChangesDrawColor.pipeline = device->createGraphicsPipeline(pipelineDesc);
+ 
+-            std::unique_ptr<RenderShader> depthShader = device->createShader(CREATE_SHADER_INPUTS(FbChangesDrawDepthPSBlobDXIL, FbChangesDrawDepthPSBlobSPIRV, FbChangesDrawDepthPSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> depthShader = device->createShader(CREATE_SHADER_INPUTS(FbChangesDrawDepthPS, "PSMain", shaderFormat));
+             pipelineDesc.pipelineLayout = fbChangesDrawDepth.pipelineLayout.get();
+             pipelineDesc.pixelShader = depthShader.get();
+             pipelineDesc.depthEnabled = true;
+             pipelineDesc.depthFunction = RenderComparisonFunction::ALWAYS;
+             pipelineDesc.depthWriteEnabled = true;
+-            pipelineDesc.depthTargetFormat = RenderFormat::D32_FLOAT;
++            pipelineDesc.depthTargetFormat = RenderTarget::depthBufferFormat();
+             fbChangesDrawDepth.pipeline = device->createGraphicsPipeline(pipelineDesc);
+         }
+ 
+@@ -821,7 +930,7 @@ namespace RT64 {
+             pipelineDesc.depthEnabled = true;
+             pipelineDesc.depthFunction = RenderComparisonFunction::ALWAYS;
+             pipelineDesc.depthWriteEnabled = true;
+-            pipelineDesc.depthTargetFormat = RenderFormat::D32_FLOAT;
++            pipelineDesc.depthTargetFormat = RenderTarget::depthBufferFormat();
+             pipelineDesc.pipelineLayout = rtCopyColorToDepth.pipelineLayout.get();
+             pipelineDesc.pixelShader = colorToDepthShader.get();
+             pipelineDesc.multisampling = RenderMultisampling();
+@@ -835,6 +944,55 @@ namespace RT64 {
+             }
+         }
+ 
++        // Copy a depth group's depth where its own triangles land (RenderTarget::beginDepthGroupCopy()): the group's calls are
++        // drawn again with their own positions, and each sample they cover takes the depth of the input at that sample.
++        {
++            static const RenderInputSlot DepthGroupCopyInputSlots[1] = {
++                RenderInputSlot(0, RenderFormatSize(RenderFormat::R32G32B32A32_FLOAT))
++            };
++
++            static const RenderInputElement DepthGroupCopyInputElements[1] = {
++                RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32B32A32_FLOAT, 0, 0)
++            };
++
++            // Its pipeline reads vertices, which D3D12 only allows with a layout that says so: without it the pipeline
++            // fails to create and every copy draws nothing, so a group's depth is never restored.
++            RenderTargetCopyDescriptorSet descriptorSet;
++            layoutBuilder.begin(false, true);
++            layoutBuilder.addDescriptorSet(descriptorSet);
++            layoutBuilder.addPushConstant(0, 0, sizeof(interop::DepthGroupCopyCB), RenderShaderStageFlag::VERTEX);
++            layoutBuilder.end();
++            depthGroupCopy.pipelineLayout = layoutBuilder.create(device);
++            depthGroupCopyMS.pipelineLayout = layoutBuilder.create(device);
++
++            std::unique_ptr<RenderShader> vertexShader = device->createShader(CREATE_SHADER_INPUTS(DepthGroupCopyVS, "VSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(DepthGroupCopyPS, "PSMain", shaderFormat));
++            RenderGraphicsPipelineDesc pipelineDesc;
++            pipelineDesc.inputSlots = DepthGroupCopyInputSlots;
++            pipelineDesc.inputSlotsCount = uint32_t(std::size(DepthGroupCopyInputSlots));
++            pipelineDesc.inputElements = DepthGroupCopyInputElements;
++            pipelineDesc.inputElementsCount = uint32_t(std::size(DepthGroupCopyInputElements));
++            pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
++            pipelineDesc.renderTargetFormat[0] = RenderTarget::colorBufferFormat(usesHDR);
++            pipelineDesc.renderTargetCount = 1;
++            pipelineDesc.depthEnabled = true;
++            pipelineDesc.depthFunction = RenderComparisonFunction::ALWAYS;
++            pipelineDesc.depthWriteEnabled = true;
++            pipelineDesc.depthTargetFormat = RenderTarget::depthBufferFormat();
++            pipelineDesc.vertexShader = vertexShader.get();
++            pipelineDesc.pipelineLayout = depthGroupCopy.pipelineLayout.get();
++            pipelineDesc.pixelShader = pixelShader.get();
++            depthGroupCopy.pipeline = device->createGraphicsPipeline(pipelineDesc);
++
++            if (multisampling.sampleCount > RenderSampleCount::COUNT_1) {
++                std::unique_ptr<RenderShader> pixelShaderMS = device->createShader(CREATE_SHADER_INPUTS(DepthGroupCopyPSMS, "PSMain", shaderFormat));
++                pipelineDesc.pipelineLayout = depthGroupCopyMS.pipelineLayout.get();
++                pipelineDesc.pixelShader = pixelShaderMS.get();
++                pipelineDesc.multisampling = multisampling;
++                depthGroupCopyMS.pipeline = device->createGraphicsPipeline(pipelineDesc);
++            }
++        }
++
+         // Post process.
+         {
+             PostProcessDescriptorSet descriptorSet(samplerLibrary);
+@@ -843,7 +1001,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             postProcess.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(PostProcessPSBlobDXIL, PostProcessPSBlobSPIRV, PostProcessPSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(PostProcessPS, "PSMain", shaderFormat));
+             RenderGraphicsPipelineDesc pipelineDesc;
+             pipelineDesc.pipelineLayout = postProcess.pipelineLayout.get();
+             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::AlphaBlend();
+@@ -864,7 +1022,7 @@ namespace RT64 {
+             layoutBuilder.end();
+             btShadowComposite.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(ShadowCompositePSBlobDXIL, ShadowCompositePSBlobSPIRV, ShadowCompositePSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(ShadowCompositePS, "PSMain", shaderFormat));
+             RenderBlendDesc blendDesc = RenderBlendDesc::AlphaBlend();
+             blendDesc.srcBlendAlpha = RenderBlend::ZERO;
+             blendDesc.dstBlendAlpha = RenderBlend::ONE;
+@@ -882,17 +1040,25 @@ namespace RT64 {
+         // Raytracing debug.
+         {
+             FramebufferRendererDescriptorCommonSet descriptorCommonSet(samplerLibrary, deviceCapabilities.raytracing);
+-            FramebufferRendererDescriptorTextureSet descriptorTextureSet;
+             FramebufferRendererDescriptorFramebufferSet descriptorFramebufferSet;
+             layoutBuilder.begin();
+             layoutBuilder.addDescriptorSet(descriptorCommonSet);
+-            layoutBuilder.addDescriptorSet(descriptorTextureSet);
+-            layoutBuilder.addDescriptorSet(descriptorTextureSet);
++            addFramebufferRendererTextureSets(layoutBuilder, deviceCapabilities);
+             layoutBuilder.addDescriptorSet(descriptorFramebufferSet);
+             layoutBuilder.end();
+             debug.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> pixelShader = device->createShader(CREATE_SHADER_INPUTS(DebugPSBlobDXIL, DebugPSBlobSPIRV, DebugPSBlobMSL, "PSMain", shaderFormat));
++            std::unique_ptr<RenderShader> pixelShader;
++#       if !defined(RT64_WGSL)
++            if (shaderFormat == RenderShaderFormat::SPIRV) {
++                const SPIRVBlob blob = RT64_TEXTURE_SETS_SPIRV(DebugPS, deviceCapabilities);
++                pixelShader = device->createShader(blob.data, blob.size, "PSMain", shaderFormat);
++            }
++            else
++#       endif
++            {
++                pixelShader = device->createShader(CREATE_SHADER_INPUTS(DebugPS, "PSMain", shaderFormat));
++            }
+             RenderGraphicsPipelineDesc pipelineDesc;
+             pipelineDesc.pipelineLayout = debug.pipelineLayout.get();
+             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::AlphaBlend();
+@@ -916,10 +1082,10 @@ namespace RT64 {
+             rspVertexTestZ.pipelineLayout = layoutBuilder.create(device);
+             rspVertexTestZMS.pipelineLayout = layoutBuilder.create(device);
+ 
+-            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPVertexTestZCSBlobDXIL, RSPVertexTestZCSBlobSPIRV, RSPVertexTestZCSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShader = device->createShader(CREATE_SHADER_INPUTS(RSPVertexTestZCS, "CSMain", shaderFormat));
+             rspVertexTestZ.pipeline = device->createComputePipeline(RenderComputePipelineDesc(rspVertexTestZ.pipelineLayout.get(), computeShader.get(), 1, 1, 1));
+ 
+-            std::unique_ptr<RenderShader> computeShaderMS = device->createShader(CREATE_SHADER_INPUTS(RSPVertexTestZCSMSBlobDXIL, RSPVertexTestZCSMSBlobSPIRV, RSPVertexTestZCSMSBlobMSL, "CSMain", shaderFormat));
++            std::unique_ptr<RenderShader> computeShaderMS = device->createShader(CREATE_SHADER_INPUTS(RSPVertexTestZCSMS, "CSMain", shaderFormat));
+             rspVertexTestZMS.pipeline = device->createComputePipeline(RenderComputePipelineDesc(rspVertexTestZMS.pipelineLayout.get(), computeShaderMS.get(), 1, 1, 1));
+         }
+ 
+diff --git a/src/shaders/RasterPS.hlsl b/src/shaders/RasterPS.hlsl
+index 864b4f1..44e87ce 100644
+--- a/src/shaders/RasterPS.hlsl
++++ b/src/shaders/RasterPS.hlsl
+@@ -5,6 +5,7 @@
+ #include "shared/rt64_blender.h"
+ #include "shared/rt64_color_combiner.h"
+ #include "shared/rt64_raster_params.h"
++#include "RasterRenderIndex.hlsli"
+ 
+ #include "Depth.hlsli"
+ #include "FbRendererCommon.hlsli"
+@@ -45,9 +46,154 @@ float sampleBackgroundDepth(int2 pixelPos, uint sampleCount) {
+ }
+ #endif
+ 
++#if defined(DECAL_DEPTH_BOUNDS)
++// A decal's pixel shader on WebGPU, prebuilt: it reads no depth, so a decal draws in the pass that writes depth. A pass
++// can read the depth it draws to only if it writes none, and RT64 elsewhere ends the pass for each decal that follows
++// a draw that wrote depth and begins it again after: Banjo-Tooie ~25 times a frame, each pass ~70 us of Firefox's GPU
++// process. The decal check, |pixel - surface| <= max(CoplanarDepthTolerance(surface), dz), is two depth tests against
++// the surface's depth instead, in two draws with the stencil between them (RasterShader::createPipeline()): the first
++// writes the highest surface depth that passes (greater-equal; RasterParams' padding0 is 1 for it) and marks the
++// pixels, the second the lowest (less-equal), drawn where a mark is, which it takes back.
++static float decalDepth = 0.0f;
++
++// CoplanarDepthTolerance() is the same over each band of FloatToFixedDepth()'s exponent (0, 1, 2, 3 and more), so a
++// side's bound is the farthest one of the bands gives. Two depth tests pass one interval, and the check can pass two
++// pieces: within 0.0005 of where a band starts, a surface in the band below passes with its wider tolerance
++// while one in the pixel's own band just past its narrower one doesn't, and the interval draws there too.
++float decalDepthBound(float pixelDepth, float dz, bool high) {
++    // Where the exponent becomes 1, 2 and 3: FloatToFixedDepth() rounds, so half a step below 0x20000, 0x30000, 0x38000.
++    const float bandStart[4] = { 0.0f, 131071.5f / 262143.0f, 196607.5f / 262143.0f, 229375.5f / 262143.0f };
++    float bound = high ? (pixelDepth + dz) : (pixelDepth - dz);
++    for (uint e = 0; e < 4; e++) {
++        const float tolerance = 0.0005f / float(1U << e);
++        const float start = bandStart[e];
++        const float end = (e < 3) ? bandStart[e + 1] : 2.0f;
++        if (high && (pixelDepth + tolerance >= start)) {
++            // The band's surface depths up to the pixel's plus its tolerance: the last one below the next band at most.
++            bound = max(bound, min(pixelDepth + tolerance, asfloat(asuint(end) - 1U)));
++        }
++        else if (!high && (pixelDepth - tolerance < end)) {
++            bound = min(bound, max(pixelDepth - tolerance, start));
++        }
++    }
++
++    return bound;
++}
++
++// Banjo-Tooie port: "Improved Shadows" (RasterPS() below, without DECAL_DEPTH_BOUNDS) passes a shadow decal's pixel
++// where the surface's view depth (w) is within a window of the pixel's, or, with no receiver plane, where the decal
++// check passes too. A depth maps to one w and back, monotonically for w > 0, so the window is an interval of surface
++// depths, and two depth tests pass it as they pass the decal check's: this is the side <high> picks of it, or of it
++// and the decal check's (<coplanarBound>) together, which overlap at the pixel's own depth. False where no surface
++// passes, alike for both sides. The window's terms are as RasterPS() reads them: keyCenter = (alpha, beta, viewport z
++// scale) with clip z = alpha * clip w + beta, keyScale = (window's front, viewport z offset, window's depth), primDepth
++// = (camera's height over the receiver plane, receiver's height limit), or no plane where primDepth.y isn't positive.
++bool btShadowDepthBound(const RDPParams params, float pixelDepth, float coplanarBound, bool high, out float bound) {
++    bound = coplanarBound;
++    const float alpha = params.keyCenter.x;
++    const float beta = params.keyCenter.y;
++    const float zScale = params.keyCenter.z;
++    const float zOffset = params.keyScale.y;
++    const float wPixel = beta / (((pixelDepth - zOffset) / zScale) - alpha);
++    const bool receiverPlane = (params.primDepth.y > 0.0f);
++    float behindLow = params.keyScale.x;
++    float behindHigh = params.keyScale.z;
++    if (receiverPlane) {
++        if (!(wPixel > 0.0f)) {
++            return false;
++        }
++
++        // |behind| <= the window's depth, and the receiver's height, -primDepth.x * behind / wPixel, at most its limit.
++        behindLow = -params.keyScale.z;
++        if (params.primDepth.x > 0.0f) {
++            behindLow = max(behindLow, -params.primDepth.y * wPixel / params.primDepth.x);
++        }
++        else if (params.primDepth.x < 0.0f) {
++            behindHigh = min(behindHigh, params.primDepth.y * wPixel / -params.primDepth.x);
++        }
++    }
++
++    // The surface's w is above 0.
++    const float wLow = max(wPixel + behindLow, 1e-6f);
++    const float wHigh = wPixel + behindHigh;
++    const bool window = (wHigh >= wLow);
++    const float depthA = ((alpha + beta / wLow) * zScale) + zOffset;
++    const float depthB = ((alpha + beta / wHigh) * zScale) + zOffset;
++    float low = min(depthA, depthB);
++    float highDepth = max(depthA, depthB);
++    if (receiverPlane) {
++        // Only the window, and the surface nearer than the far plane.
++        highDepth = min(highDepth, asfloat(asuint(1.0f) - 1U));
++        if (!window || (highDepth < low)) {
++            return false;
++        }
++
++        bound = high ? highDepth : low;
++    }
++    else if (window) {
++        bound = high ? max(highDepth, coplanarBound) : min(low, coplanarBound);
++    }
++
++    return true;
++}
++#endif
++
++#if defined(WEBGPU) && defined(PER_DRAW_TEXTURES)
++// Samples texture 0 or 1 (t) as the two blocks below RasterPS's #else do. With mip LOD the tiles are picked per pixel,
++// so each tile's texture slot is a switch anyway (TextureSampler.hlsli), and RasterPS samples both in a loop the shader
++// keeps, which leaves sampleTexture() in it once: most of a prebuilt pixel shader with mip LOD. Without LOD a specialized
++// shader knows each tile's slot and clamp modes only if it samples them apart, as two calls (one of Majora's Mask's
++// with two tiles is 10 KB of WGSL that way, 60 in the loop). The ubershader always loops, and so does the spec constant
++// shader the browser specializes (SPEC_CONSTANT_LOOPS). Firefox 158 builds a section's pipelines one at a time while
++// the game waits, and in a test page built GoldenEye's Dam in 5.8-8.3 s against 14.8-19.1, Pilotwings 64's menus in
++// 5.7-8.2 against 13.9-16.3 and Conker's Windy in 4.1-4.4 against 6.3-8.4 (RTX 2070, three runs each, interleaved, a
++// busy host).
++float4 sampleDrawTile(uint t, OtherMode otherMode, RenderFlags flags, int tileIndex0, int tileIndex1, float2 lowResUV, float2 highResUV, float2 ddxUV, float2 ddyUV) {
++    const bool oneCycleHardwareBug = (otherMode.cycleType() == G_CYC_1CYCLE);
++    const bool firstTile = (t == 0) || oneCycleHardwareBug;
++    const uint tileIndex = firstTile ? tileIndex0 : tileIndex1;
++    const uint globalTileIndex = instanceRenderIndices[RENDER_INDEX].rdpTileIndex + tileIndex;
++    RDPTile rdpTile = RDPTiles[globalTileIndex];
++    if (!renderFlagDynamicTiles(flags)) {
++        rdpTile.cms = firstTile ? renderCMS0(flags) : renderCMS1(flags);
++        rdpTile.cmt = firstTile ? renderCMT0(flags) : renderCMT1(flags);
++        rdpTile.nativeSampler = firstTile ? renderFlagNativeSampler0(flags) : renderFlagNativeSampler1(flags);
++    }
++
++    const GPUTile gpuTile = drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex, tileIndex);
++    const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? highResUV : lowResUV;
++    return sampleTexture(otherMode, flags, textureUV, ddxUV, ddyUV, rdpTile, gpuTile, (t == 1) && oneCycleHardwareBug);
++}
++#endif
++
++#if RDP_DECAL_TOLERANCE
++// RT64_RDP_DECAL_TOLERANCE: how far a decal's pixel may be from the surface under it, as the RDP's depth test gives it
++// for a pixel's slope dz (the sum of its depth's x and y steps a native pixel, 0 to 1 for 0 to 0x3ffff). The RDP takes
++// the slope in whole steps of 8 (dzdx and dzdy's integer parts) up to the next power of two, doubles the surface's own
++// when the surface's depth is under 0x38000 (exponent below 3) and passes a decal within 8 times the larger of the two,
++// down to a power of two: 2 to 4 times the slope, or 1 to 2 past 0x38000, where RT64 passes 1. A decal lies on the
++// surface it marks, so the surface's slope is taken as the decal's own, and its depth as the pixel's. Coin Block
++// Blitz's block shadows in Mario Party sit 1.1 to 4 times the ground's slope above it, and only this draws them.
++float rdpDecalTolerance(float dz, float depth) {
++    const uint dzSteps = uint(dz * 262143.0f) >> 3;
++    const uint dzPix = (dzSteps >= 0x8000U) ? 0x8000U : ((dzSteps == 0U) ? 1U : (2U << uint(firstbithigh(dzSteps))));
++    const uint exponent = ExponentFromFixedDepth(FloatToFixedDepth(depth));
++    const uint surfaceDz = (exponent < 3U) ? max(dzPix << 1, 16U >> exponent) : dzPix;
++    const uint combinedDz = 1U << uint(firstbithigh(dzPix | surfaceDz));
++    return float(combinedDz << 3) / 262143.0f;
++}
++#endif
++
+ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float2 vertexUV, float4 vertexSmoothColor, float4 vertexFlatColor,
+     bool isFrontFace, out float4 resultColor, out float4 resultAlpha) 
+ {
++    // Derivatives first, while every pixel of the quad is still running: they are undefined after a pixel returns, and
++    // WGSL refuses them in control flow that can differ between pixels.
++    const float ddxDepth = ddx(vertexPosition.z);
++    const float ddyDepth = ddy(vertexPosition.z);
++    float2 ddxVertexUV = ddx(vertexUV);
++    float2 ddyVertexUV = ddy(vertexUV);
++
+     const OtherMode otherMode = { rp.omL, rp.omH };
+ #if defined(DYNAMIC_RENDER_PARAMS)
+     if ((otherMode.cycleType() != G_CYC_COPY) && renderFlagCulling(rp.flags) && isFrontFace) {
+@@ -55,7 +201,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+     }
+ #endif
+     
+-    const uint instanceIndex = instanceRenderIndices[gConstants.renderIndex].instanceIndex;
++    const uint instanceIndex = instanceRenderIndices[RENDER_INDEX].instanceIndex;
+     const float4 vertexColor = renderFlagSmoothShade(rp.flags) ? vertexSmoothColor : float4(vertexFlatColor.rgb, vertexSmoothColor.a);
+     const ColorCombiner colorCombiner = { rp.ccL, rp.ccH };
+     const bool depthClampNear = renderFlagNoN(rp.flags);
+@@ -93,23 +239,41 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+     }
+ 
+     if (depthDecal) {
+-        // Sample the depth buffer for this pixel to compare for the decal check.
+-        int2 pixelPos = floor(vertexPosition.xy);
+-        uint sampleCount = 1U << renderFlagSampleCount(rp.flags);
+-        float surfaceDepth = sampleBackgroundDepth(pixelPos, sampleCount);
+-
+         // Calculate the decal depth tolerance based on the depth derivatives (or the prim dz value if prim depth source is enabled).
+         float dz;
+         if (zSourcePrim) {
+             dz = instanceRDPParams[instanceIndex].primDepth.y;
+         }
+         else {
+-            dz = (abs(ddx(vertexPosition.z)) + abs(ddy(vertexPosition.z))) * FbParams.resolutionScale.y;
++            dz = (abs(ddxDepth) + abs(ddyDepth)) * FbParams.resolutionScale.y;
++        }
++
++        const float pixelDepth = select(depthClampNear, max(vertexPosition.z, 0.0f), vertexPosition.z);
++#if RDP_DECAL_TOLERANCE
++        if (!zSourcePrim) {
++            dz = rdpDecalTolerance(dz, pixelDepth);
++        }
++#endif
++#if defined(DECAL_DEPTH_BOUNDS)
++        // The depth tests do the check (decalDepthBound()).
++        // gEXSetDecalFront: the surface may be nearer than the pixel by the depth's precision alone (the bands' tolerance).
++        const bool highBound = (gConstants.padding0 != 0);
++        decalDepth = decalDepthBound(pixelDepth, ((instanceRDPParams[instanceIndex].decalFront != 0) && !highBound) ? 0.0f : dz, highBound);
++        if (!zSourcePrim && (instanceRDPParams[instanceIndex].keyScale.x < 0.0f)) {
++            // Banjo-Tooie "Improved Shadows": the window below (#else) as bounds too (btShadowDepthBound()).
++            if (!btShadowDepthBound(instanceRDPParams[instanceIndex], pixelDepth, decalDepth, highBound, decalDepth)) {
++                return false;
++            }
+         }
++#else
++        // Sample the depth buffer for this pixel to compare for the decal check.
++        int2 pixelPos = floor(vertexPosition.xy);
++        uint sampleCount = 1U << renderFlagSampleCount(rp.flags);
++        float surfaceDepth = sampleBackgroundDepth(pixelPos, sampleCount);
+ 
+         // Perform the decal depth tolerance check.
+         const float DepthTolerance = max(CoplanarDepthTolerance(surfaceDepth), dz);
+-        const float pixelDepth = select(depthClampNear, max(vertexPosition.z, 0.0f), vertexPosition.z);
++        const float BehindTolerance = (instanceRDPParams[instanceIndex].decalFront != 0) ? CoplanarDepthTolerance(surfaceDepth) : DepthTolerance;
+         // Banjo-Tooie "Improved Shadows" (State::btImproveShadows): a shadow-buffer decal also passes wherever the
+         // surface lies within a window of linear view depth around the shadow's plane -- a lower step, a sloped
+         // or uneven floor -- instead of only where it is coplanar. keyScale.x < 0 marks it (the chroma key those
+@@ -140,20 +304,78 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+             }
+         }
+ 
+-        if (!shadowWindow && (abs(pixelDepth - surfaceDepth) > DepthTolerance)) {
++        if (!shadowWindow && ((surfaceDepth - pixelDepth > DepthTolerance) || (pixelDepth - surfaceDepth > BehindTolerance))) {
+             return false;
+         }
++#endif
+     }
+     
+-    float2 ddxVertexUV = ddx(vertexUV);
+-    float2 ddyVertexUV = ddy(vertexUV);
+     float2 lowResUV = vertexUV;
+     if (!renderFlagUpscale2D(rp.flags)) {
+-        float2 screenPos = floor(vertexPosition.xy);
++        // fmod divides, and a GPU that divides with an approximate reciprocal (AMD RDNA3 under RADV) gives back the
++        // scale, or a hair less where fmod is frac(x / y) * y (DXIL's), instead of 0 for a pixel on a multiple of a scale
++        // that isn't a power of two (3x, 5x, 6x), as any GPU does for a Manual scale that rounds up as a float (3.2):
++        // that pixel's UV lands a texel early and the first column of each 2D strip samples outside its tile. So the
++        // position is first taken down by whole native pixels to below the scale, where the fmod below can't wrap. A
++        // remainder within 1/64 of the scale is the division's error, under 1/128 at any texture width (16384), and is
++        // none: Auto's scale is whole, so a real remainder is a whole number. The misalignment the next line adds is
++        // taken off here (it is whole), so a recomp's own version of the fmod line still takes this one in, and the
++        // locals here are named apart from what such a version declares (a99c25b's subPixel).
++        float2 nativeScale = FbParams.resolutionScale.yy;
++        float2 alignedPos = floor(vertexPosition.xy) + float2(FbParams.horizontalMisalignment, 0.0f);
++        float2 alignedRemainder = alignedPos - floor(alignedPos / nativeScale) * nativeScale;
++        alignedRemainder = select(alignedRemainder > nativeScale - 1.0f / 64.0f, alignedRemainder - nativeScale,
++            alignedRemainder);
++        float2 screenPos = alignedRemainder - float2(FbParams.horizontalMisalignment, 0.0f);
+         screenPos.x += FbParams.horizontalMisalignment;
+         lowResUV -= fmod(screenPos.xy, FbParams.resolutionScale.yy) * float2(ddxVertexUV.x, ddyVertexUV.y);
+     }
+-    
++
++    // A high resolution tile is sampled at vertexUV, which on a rect drawn backwards (a negative dsdx or dtdy) runs
++    // one native pixel behind the texel the low resolution UV picks, so its last row or column samples outside the
++    // tile. With FLIPPED_RECT_HIGH_RES (RT64_FLIPPED_RECT_HIGH_RES, on with WGSL) each native pixel starts at the texel
++    // it shows instead.
++    float2 highResUV = vertexUV;
++#if defined(FLIPPED_RECT_HIGH_RES)
++    if (renderFlagRect(rp.flags) && !renderFlagUpscale2D(rp.flags)) {
++        highResUV -= min(float2(ddxVertexUV.x, ddyVertexUV.y), 0.0f) * FbParams.resolutionScale.yy;
++    }
++#endif
++
++#if defined(RECT_OWN_PIXEL_GRID)
++    // RT64_RECT_OWN_PIXEL_GRID (on with WGSL): a texrect's low resolution UV steps a native pixel at a time from the
++    // rect's own first texcoords, as the RDP steps them from the rect's corner, not on the screen's grid above: a pixel
++    // takes the texcoords its native pixel starts at, the rect's first and a whole number of its steps (its dsdx and
++    // dtdy), the native pixel being the one whose span of texcoords the pixel's center is in. So the native pixels
++    // are as wide as the renderer drew the rect, which is placed on whole pixels of the screen: a stretched rect's are
++    // wider than tall, and on the screen's grid its first pixels sampled the texel before its first, and a rect drawn
++    // a pixel wider or narrower than its scale makes it (537.6 rounded to 538 at 12.8 a native pixel) had its texels
++    // drift off a grid stepped at the scale's width, a column lost or doubled across it. The draw's render indices
++    // (rt64_render_indices.h) hold the first texcoords and the steps, 0 for no rect; an axis that doesn't step keeps
++    // the first.
++    const RenderIndices gridIndices = instanceRenderIndices[RENDER_INDEX];
++    const float2 gridStep = float2(gridIndices.rectGridStepU, gridIndices.rectGridStepV);
++    if (renderFlagRect(rp.flags) && !renderFlagUpscale2D(rp.flags) && any(gridStep != 0.0f)) {
++        const float2 gridOrigin = float2(gridIndices.rectGridU, gridIndices.rectGridV);
++        const float2 centerUV = vertexUV + 0.5f * (ddxVertexUV + ddyVertexUV);
++        const float2 safeStep = gridStep + float2(gridStep == 0.0f);
++        lowResUV = gridOrigin + floor((centerUV - gridOrigin) / safeStep) * gridStep;
++    }
++#endif
++
++#if defined(UPSCALED_RECT_LAST_TEXEL)
++    // RT64_UPSCALED_RECT_LAST_TEXEL (on with WGSL): a texrect drawn upscaled is kept to the texels the RDP samples, the
++    // box from its first pixel's texcoords to its last's that the renderer gives it (rt64_render_indices.h): its last
++    // native pixel, drawn at a high resolution, otherwise steps on toward its far edge's, past the picture it shows.
++    const RenderIndices rectIndices = instanceRenderIndices[RENDER_INDEX];
++    if (renderFlagRect(rp.flags) && renderFlagUpscale2D(rp.flags) && (rectIndices.rectTexelMaxU >= rectIndices.rectTexelMinU)) {
++        const float2 texelMin = float2(rectIndices.rectTexelMinU, rectIndices.rectTexelMinV);
++        const float2 texelMax = float2(rectIndices.rectTexelMaxU, rectIndices.rectTexelMaxV);
++        lowResUV = clamp(lowResUV, texelMin, texelMax);
++        highResUV = clamp(highResUV, texelMin, texelMax);
++    }
++#endif
++
+     int tileIndex0 = 0;
+     int tileIndex1 = 1;
+     float lodFraction;
+@@ -162,12 +384,46 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+         lodScale = FbParams.resolutionScale.y;
+     }
+     
+-    computeLOD(otherMode, instanceRenderIndices[gConstants.renderIndex].rdpTileCount, instanceRDPParams[instanceIndex].primLOD, lodScale, ddxVertexUV, ddyVertexUV, tileIndex0, tileIndex1, lodFraction);
++    computeLOD(otherMode, instanceRenderIndices[RENDER_INDEX].rdpTileCount, instanceRDPParams[instanceIndex].primLOD, lodScale, ddxVertexUV, ddyVertexUV, tileIndex0, tileIndex1, lodFraction);
+ 
+     float4 texVal0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+     float4 texVal1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
++#if defined(WEBGPU) && defined(PER_DRAW_TEXTURES)
++    // The tiles in a loop or apart: sampleDrawTile() says when.
++    const bool usesTexture0 = renderFlagUsesTexture0(rp.flags);
++    const bool usesTexture1 = renderFlagUsesTexture1(rp.flags);
++    const bool loopTiles = usesTexture0 && usesTexture1 && (otherMode.textLOD() == G_TL_LOD);
++#if !defined(DYNAMIC_RENDER_PARAMS) && !defined(SPEC_CONSTANT_LOOPS)
++    if (!loopTiles) {
++        if (usesTexture0) {
++            texVal0 = sampleDrawTile(0, otherMode, rp.flags, tileIndex0, tileIndex1, lowResUV, highResUV, ddxVertexUV, ddyVertexUV);
++        }
++
++        if (usesTexture1) {
++            texVal1 = sampleDrawTile(1, otherMode, rp.flags, tileIndex0, tileIndex1, lowResUV, highResUV, ddxVertexUV, ddyVertexUV);
++        }
++    }
++    else
++#endif
++    {
++        [loop]
++        for (uint t = 0; t < 2; t++) {
++            if (!((t == 0) ? usesTexture0 : usesTexture1)) {
++                continue;
++            }
++
++            const float4 texVal = sampleDrawTile(t, otherMode, rp.flags, tileIndex0, tileIndex1, lowResUV, highResUV, ddxVertexUV, ddyVertexUV);
++            if (t == 0) {
++                texVal0 = texVal;
++            }
++            else {
++                texVal1 = texVal;
++            }
++        }
++    }
++#else
+     if (renderFlagUsesTexture0(rp.flags)) {
+-        const uint globalTileIndex = instanceRenderIndices[gConstants.renderIndex].rdpTileIndex + tileIndex0;
++        const uint globalTileIndex = instanceRenderIndices[RENDER_INDEX].rdpTileIndex + tileIndex0;
+         RDPTile rdpTile = RDPTiles[globalTileIndex];
+         if (!renderFlagDynamicTiles(rp.flags)) {
+             rdpTile.cms = renderCMS0(rp.flags);
+@@ -175,14 +431,15 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+             rdpTile.nativeSampler = renderFlagNativeSampler0(rp.flags);
+         }
+         
+-        const GPUTile gpuTile = GPUTiles[globalTileIndex];
+-        const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? vertexUV : lowResUV;
++        const GPUTile gpuTile = drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex, tileIndex0);
++        const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? highResUV : lowResUV;
+         texVal0 = sampleTexture(otherMode, rp.flags, textureUV, ddxVertexUV, ddyVertexUV, rdpTile, gpuTile, false);
+     }
+     
+     if (renderFlagUsesTexture1(rp.flags)) {
+         const bool oneCycleHardwareBug = (otherMode.cycleType() == G_CYC_1CYCLE);
+-        const uint globalTileIndex = instanceRenderIndices[gConstants.renderIndex].rdpTileIndex + (oneCycleHardwareBug ? tileIndex0 : tileIndex1);
++        const uint tileIndex = oneCycleHardwareBug ? tileIndex0 : tileIndex1;
++        const uint globalTileIndex = instanceRenderIndices[RENDER_INDEX].rdpTileIndex + tileIndex;
+         RDPTile rdpTile = RDPTiles[globalTileIndex];
+         if (!renderFlagDynamicTiles(rp.flags)) {
+             rdpTile.cms = oneCycleHardwareBug ? renderCMS0(rp.flags) : renderCMS1(rp.flags);
+@@ -190,12 +447,13 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+             rdpTile.nativeSampler = oneCycleHardwareBug ? renderFlagNativeSampler0(rp.flags) : renderFlagNativeSampler1(rp.flags);
+         }
+         
+-        const GPUTile gpuTile = GPUTiles[globalTileIndex];
+-        const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? vertexUV : lowResUV;
++        const GPUTile gpuTile = drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex, tileIndex);
++        const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? highResUV : lowResUV;
+         const uint nativeSampler = renderFlagNativeSampler1(rp.flags);
+         texVal1 = sampleTexture(otherMode, rp.flags, textureUV, ddxVertexUV, ddyVertexUV, rdpTile, gpuTile, oneCycleHardwareBug);
+     }
+-    
++#endif
++
+     // Color combiner.
+     float4 shadeColor = vertexColor;
+     float4 combinerColor;
+@@ -288,8 +546,16 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+         resultColor.a = resultCvg;
+     }
+     
++#if defined(WEBGPU) && !defined(DUAL_SOURCE_BLENDING)
++    // Without dual-source blending, which WebGPU leaves optional, an alpha-blended draw blends by the alpha of its one
++    // output, so the blend factor takes the coverage's place there.
++    if (alphaBlend) {
++        resultColor.a = resultAlpha.a;
++    }
++#endif
++
+     // Add highlight color to the last step.
+-    uint highlightColorUint = instanceRenderIndices[gConstants.renderIndex].highlightColor;
++    uint highlightColorUint = instanceRenderIndices[RENDER_INDEX].highlightColor;
+     if (highlightColorUint > 0) {
+         float4 highlightColor = RGBA32ToFloat4(highlightColorUint);
+         resultColor = lerp(resultColor, highlightColor, highlightColor.a);
+@@ -306,7 +572,7 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
+ 
+ #if defined(DYNAMIC_RENDER_PARAMS)
+ RenderParams getRenderParams() {
+-    uint instanceIndex = instanceRenderIndices[gConstants.renderIndex].instanceIndex;
++    uint instanceIndex = instanceRenderIndices[RENDER_INDEX].instanceIndex;
+     return DynamicRenderParams[instanceIndex];
+ }
+ #elif defined(SPEC_CONSTANT_RENDER_PARAMS)
+@@ -321,13 +587,26 @@ void PSMain(
+ #if defined(DYNAMIC_RENDER_PARAMS) || defined(VERTEX_FLAT_COLOR)
+     , nointerpolation in float4 vertexFlatColor : COLOR1
+ #endif
++#ifdef RT64_RENDER_INDEX_BY_INSTANCE
++    , nointerpolation in uint vertexRenderIndex : RENDERINDEX
++#endif
+ #if defined(DYNAMIC_RENDER_PARAMS)
+     , bool isFrontFace : SV_IsFrontFace
+ #endif
++#if defined(WEBGPU) && !defined(DUAL_SOURCE_BLENDING)
++    , [[vk::location(0)]] out float4 pixelColor : SV_TARGET0
++#else
+     , [[vk::location(0)]] [[vk::index(0)]] out float4 pixelColor : SV_TARGET0
+     , [[vk::location(0)]] [[vk::index(1)]] out float4 pixelAlpha : SV_TARGET1
++#endif
++#if defined(DECAL_DEPTH_BOUNDS)
++    , out float pixelDepth : SV_Depth
++#endif
+ )
+ {
++#ifdef RT64_RENDER_INDEX_BY_INSTANCE
++    gRenderIndex = vertexRenderIndex;
++#endif
+ #if !defined(DYNAMIC_RENDER_PARAMS)
+ #if !defined(VERTEX_FLAT_COLOR)
+     float4 vertexFlatColor = 0.0f;
+@@ -342,6 +621,11 @@ void PSMain(
+     }
+ 
+     pixelColor = resultColor;
++#if defined(DECAL_DEPTH_BOUNDS)
++    pixelDepth = decalDepth;
++#endif
++#if !defined(WEBGPU) || defined(DUAL_SOURCE_BLENDING)
+     pixelAlpha = resultAlpha;
++#endif
+ }
+ #endif
+diff --git a/src/shaders/TextureSampler.hlsli b/src/shaders/TextureSampler.hlsli
+index 1745f1d..0a4a531 100644
+--- a/src/shaders/TextureSampler.hlsli
++++ b/src/shaders/TextureSampler.hlsli
+@@ -18,12 +18,96 @@
+ // We prefer using for loops to reduce the size of the final ubershader as much as possible.
+ // When using specialized shaders, we prefer to unroll the loop manually to give re-spirv an
+ // easier time to eliminate dead code, as its graph model can't handle the loop constructs yet.
+-#ifdef DYNAMIC_RENDER_PARAMS
++// A WGSL build's spec constant shaders, which the browser specializes with override values and nothing strips of dead
++// code beforehand, keep the loops too (SPEC_CONSTANT_LOOPS, CMakeLists.txt).
++#if defined(DYNAMIC_RENDER_PARAMS) || defined(SPEC_CONSTANT_LOOPS)
+ #define USE_FOR_LOOPS 1
+ #else
+ #define USE_FOR_LOOPS 0
+ #endif
+ 
++// Where a tile's texture is. With descriptor indexing, textureIndex is the texture cache index of the tile's texture
++// (set 1) or of its TMEM (set 2). Without it (PER_DRAW_TEXTURES), the renderer binds each draw's textures in a set of
++// their own, one slot per tile of the draw, so a texture is picked by the tile's number within its draw, which
++// drawGPUTile() puts in drawSlot. The cache index still finds the TMEM, in gTMEMPool. A switch picks the slot, since
++// core WebGPU can't index bindings. The slot is never read from a buffer, so a specialized shader that knows the
++// tile's number (one without mip LOD) knows its slot, and spirv-opt keeps only that case. In the bits of textureIndex,
++// every texture read stayed a switch of 8 reads: a prebuilt pixel shader without LOD is a third of the WGSL without
++// it, and in Firefox 158, which builds pipelines one at a time, Majora's Mask's Clock Town took 9.3-10.4 s against
++// 15.1-18.2 s and Rush 2049's boot 11.9-12.6 s against 13.6-14.6 s (RTX 2070). Shaders with LOD keep the switch.
++#ifdef PER_DRAW_TEXTURES
++#define tileTMEM(gpuTile) ((gpuTile).textureIndex * RDP_TMEM_BYTES)
++
++#define TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL) \
++    switch ((gpuTile).drawSlot) { \
++    case 0: return TEXTURE_CALL(gTileTexture0); \
++    case 1: return TEXTURE_CALL(gTileTexture1); \
++    case 2: return TEXTURE_CALL(gTileTexture2); \
++    case 3: return TEXTURE_CALL(gTileTexture3); \
++    case 4: return TEXTURE_CALL(gTileTexture4); \
++    case 5: return TEXTURE_CALL(gTileTexture5); \
++    case 6: return TEXTURE_CALL(gTileTexture6); \
++    default: return TEXTURE_CALL(gTileTexture7); \
++    }
++
++// The same with the slot's sampler (gTileSampler0 to 7), for a linear sample.
++#define TILE_TEXTURE_SAMPLER_SWITCH(gpuTile, TEXTURE_SAMPLER_CALL) \
++    switch ((gpuTile).drawSlot) { \
++    case 0: return TEXTURE_SAMPLER_CALL(gTileTexture0, gTileSampler0); \
++    case 1: return TEXTURE_SAMPLER_CALL(gTileTexture1, gTileSampler1); \
++    case 2: return TEXTURE_SAMPLER_CALL(gTileTexture2, gTileSampler2); \
++    case 3: return TEXTURE_SAMPLER_CALL(gTileTexture3, gTileSampler3); \
++    case 4: return TEXTURE_SAMPLER_CALL(gTileTexture4, gTileSampler4); \
++    case 5: return TEXTURE_SAMPLER_CALL(gTileTexture5, gTileSampler5); \
++    case 6: return TEXTURE_SAMPLER_CALL(gTileTexture6, gTileSampler6); \
++    default: return TEXTURE_SAMPLER_CALL(gTileTexture7, gTileSampler7); \
++    }
++#else
++#define tileTMEM(gpuTile) gTMEM[NonUniformResourceIndex((gpuTile).textureIndex)]
++#define TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL) return TEXTURE_CALL(gTextures[NonUniformResourceIndex((gpuTile).textureIndex)]);
++#endif
++
++// The GPU tile of the draw's tile tileIndex (0 to 7).
++GPUTile drawGPUTile(uint rdpTileIndex, uint tileIndex) {
++    GPUTile gpuTile = GPUTiles[rdpTileIndex + tileIndex];
++#ifdef PER_DRAW_TEXTURES
++    gpuTile.drawSlot = tileIndex;
++#endif
++    return gpuTile;
++}
++
++float4 loadTileTexture(const GPUTile gpuTile, int3 texelMip) {
++#define TEXTURE_CALL(texture) texture.Load(texelMip)
++    TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL)
++#undef TEXTURE_CALL
++}
++
++#ifdef PER_DRAW_TEXTURES
++// A texel for each tap of a filter (only the first without filtering), in one switch over the slots.
++#define LOAD_TILE_TEXELS(texture) \
++    samples[0] = texture.Load(int3(texels[0], mipLevel)); \
++    if (filtering) { \
++        samples[1] = texture.Load(int3(texels[1], mipLevel)); \
++        samples[2] = texture.Load(int3(texels[2], mipLevel)); \
++        samples[3] = texture.Load(int3(texels[3], mipLevel)); \
++    } \
++    break;
++
++void loadTileTexels(const GPUTile gpuTile, int2 texels[4], uint mipLevel, bool filtering, inout float4 samples[4]) {
++    switch (gpuTile.drawSlot) {
++    case 0: LOAD_TILE_TEXELS(gTileTexture0)
++    case 1: LOAD_TILE_TEXELS(gTileTexture1)
++    case 2: LOAD_TILE_TEXELS(gTileTexture2)
++    case 3: LOAD_TILE_TEXELS(gTileTexture3)
++    case 4: LOAD_TILE_TEXELS(gTileTexture4)
++    case 5: LOAD_TILE_TEXELS(gTileTexture5)
++    case 6: LOAD_TILE_TEXELS(gTileTexture6)
++    default: LOAD_TILE_TEXELS(gTileTexture7)
++    }
++}
++#undef LOAD_TILE_TEXELS
++#endif
++
+ void computeLOD(OtherMode otherMode, uint rdpTileCount, float2 primLOD, float resLodScale, float2 ddxUV, float2 ddyUV, inout int tileIndex0, inout int tileIndex1, out float lodFraction) {
+     const bool usesLOD = (otherMode.textLOD() == G_TL_LOD);
+     if (usesLOD) {
+@@ -71,7 +155,8 @@ void computeLOD(OtherMode otherMode, uint rdpTileCount, float2 primLOD, float re
+     }
+ }
+ 
+-float4 clampWrapMirrorSample(const RDPTile rdpTile, const GPUTile gpuTile, float2 tcScale, int2 texelInt, uint tlut, bool gpuTileUsesTMEM, uint mipLevel) {
++// The texel a tap reads, with the tile's clamp, wrap and mirror applied.
++int2 clampWrapMirrorTexel(const RDPTile rdpTile, const GPUTile gpuTile, float2 tcScale, int2 texelInt) {
+     if (rdpTile.cms & G_TX_CLAMP) {
+         texelInt.x = clamp(texelInt.x, 0, (round(tcScale.x * rdpTile.lrs) / 4) - (round(tcScale.x * rdpTile.uls) / 4) + round(tcScale.x - 1.0f));
+     }
+@@ -97,24 +182,45 @@ float4 clampWrapMirrorSample(const RDPTile rdpTile, const GPUTile gpuTile, float
+     }
+     
+     // Allows selection of only particular columns or rows as defined by the tile.
+-    texelInt = (texelInt & gpuTile.texelMask) + gpuTile.texelShift;
++    return (texelInt & gpuTile.texelMask) + gpuTile.texelShift;
++}
++
++float4 clampWrapMirrorSample(const RDPTile rdpTile, const GPUTile gpuTile, float2 tcScale, int2 texelInt, uint tlut, bool gpuTileUsesTMEM, uint mipLevel) {
++    texelInt = clampWrapMirrorTexel(rdpTile, gpuTile, tcScale, texelInt);
+ 
+     // Check if tile requires TMEM decoding and sample using dynamic decoding.
+     if (gpuTileUsesTMEM) {
+-        return sampleTMEM(texelInt, rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, gTMEM[NonUniformResourceIndex(gpuTile.textureIndex)]);
++        return sampleTMEM(texelInt, rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, tileTMEM(gpuTile));
+     }
+     // Sample the color version directly.
+     else {
+-        return gTextures[NonUniformResourceIndex(gpuTile.textureIndex)].Load(int3(texelInt, mipLevel));
++        return loadTileTexture(gpuTile, int3(texelInt, mipLevel));
+     }
+ }
+ 
+ static const float LowPrecision = 128.0f;
+ 
++#ifdef WEBGPU
++// WebGPU guarantees only 16 samplers in a stage, and nearest ones for every address mode would be 9 more. A nearest
++// sample at a texel's centre is that texel, so it is loaded, with the sampler's address mode applied to the texel coordinate first: outside
++// the switch over the draw's texture slots, which then holds only the load, rather than this once per slot.
++int2 nativeSamplerTexel(uint nativeSampler, int2 texelBaseInt, float2 textureSize) {
++    const int2 size = int2(textureSize);
++    const uint addressModeU = (nativeSampler - 1) / 3;
++    const uint addressModeV = (nativeSampler - 1) % 3;
++    int2 texel = texelBaseInt;
++    int2 period = int2(addressModeU == 1 ? 2 : 1, addressModeV == 1 ? 2 : 1) * size;
++    int2 wrapped = ((texel % period) + period) % period;
++    int2 mirrored = select(wrapped < size, wrapped, period - 1 - wrapped);
++    texel.x = (addressModeU == 2) ? clamp(texel.x, 0, size.x - 1) : mirrored.x;
++    texel.y = (addressModeV == 2) ? clamp(texel.y, 0, size.y - 1) : mirrored.y;
++    return texel;
++}
++#else
+ float4 sampleTextureNative(Texture2D texture, uint nativeSampler, int2 texelBaseInt, float2 textureSize) {
+     // Transform to native coordinate. Half pixel offset is required to reach the desired texel.
+     float2 nativeUVCoord = (float2(texelBaseInt) + 0.5f) / textureSize;
+-            
++
+     // Choose the native sampler that was determined to be compatible.
+     switch (nativeSampler) {
+         case NATIVE_SAMPLER_WRAP_WRAP:
+@@ -138,7 +244,59 @@ float4 sampleTextureNative(Texture2D texture, uint nativeSampler, int2 texelBase
+             return texture.SampleLevel(gNearestClampClampSampler, nativeUVCoord, 0.0f);
+     }
+ }
++#endif
++
++#ifndef PER_DRAW_TEXTURES
++float4 sampleTextureGrad(Texture2D texture, uint nativeSampler, float2 nativeUVCoord, float2 ddxUVNorm, float2 ddyUVNorm) {
++    // Choose the native sampler that was determined to be compatible.
++    switch (nativeSampler) {
++        case NATIVE_SAMPLER_WRAP_WRAP:
++            return texture.SampleGrad(gLinearWrapWrapSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_WRAP_MIRROR:
++            return texture.SampleGrad(gLinearWrapMirrorSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_WRAP_CLAMP:
++            return texture.SampleGrad(gLinearWrapClampSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_MIRROR_WRAP:
++            return texture.SampleGrad(gLinearMirrorWrapSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_MIRROR_MIRROR:
++            return texture.SampleGrad(gLinearMirrorMirrorSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_MIRROR_CLAMP:
++            return texture.SampleGrad(gLinearMirrorClampSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_CLAMP_WRAP:
++            return texture.SampleGrad(gLinearClampWrapSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_CLAMP_MIRROR:
++            return texture.SampleGrad(gLinearClampMirrorSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++        case NATIVE_SAMPLER_CLAMP_CLAMP:
++        default:
++            return texture.SampleGrad(gLinearClampClampSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
++    }
++}
++#endif
++
++float4 sampleTileTextureNative(const GPUTile gpuTile, uint nativeSampler, int2 texelBaseInt) {
++#ifdef WEBGPU
++    return loadTileTexture(gpuTile, int3(nativeSamplerTexel(nativeSampler, texelBaseInt, gpuTile.textureDimensions.xy), 0));
++#else
++#define TEXTURE_CALL(texture) sampleTextureNative(texture, nativeSampler, texelBaseInt, gpuTile.textureDimensions.xy)
++    TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL)
++#undef TEXTURE_CALL
++#endif
++}
++
++float4 sampleTileTextureGrad(const GPUTile gpuTile, uint nativeSampler, float2 nativeUVCoord, float2 ddxUVNorm, float2 ddyUVNorm) {
++#ifdef PER_DRAW_TEXTURES
++    // The renderer bound the slot's sampler for nativeSampler (FramebufferRenderer::updateDrawTextureSets).
++#define TEXTURE_SAMPLER_CALL(texture, sampler) texture.SampleGrad(sampler, nativeUVCoord, ddxUVNorm, ddyUVNorm)
++    TILE_TEXTURE_SAMPLER_SWITCH(gpuTile, TEXTURE_SAMPLER_CALL)
++#undef TEXTURE_SAMPLER_CALL
++#else
++#define TEXTURE_CALL(texture) sampleTextureGrad(texture, nativeSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm)
++    TILE_TEXTURE_SWITCH(gpuTile, TEXTURE_CALL)
++#undef TEXTURE_CALL
++#endif
++}
+ 
++#if !defined(WEBGPU)
+ float4 sampleTileTexelAt(bool isStitched, bool useClampWrap, Texture2D texture, uint nativeSampler, const RDPTile rdpTile, const GPUTile gpuTile, float2 tcScale, uint tlut, bool gpuTileUsesTMEM, uint mipLevel, int2 coord) {
+     if (isStitched) {
+         const int2 maxTexel = int2(gpuTile.textureDimensions.xy) - 1;
+@@ -161,6 +319,12 @@ void catmullRomWeights(float t, out float w0, out float w1, out float w2, out fl
+     w2 = 0.5f * t + 2.0f * t2 - 1.5f * t3;
+     w3 = -0.5f * t2 + 0.5f * t3;
+ }
++#endif
++
++#if FILTER_BY_ALPHA
++// RT64_FILTER_BY_ALPHA: set by sampleTexture() for the levels it samples, which keep their parameters.
++static bool gFilterByAlpha;
++#endif
+ 
+ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool filterBilerp, bool filterAverage, bool linearFiltering, float2 uvCoord, uint tlut, bool canDecodeTMEM, uint mipLevel, bool usesHDR, float2 ddxUV, float2 ddyUV) {
+     float2 tcScale = gpuTile.tcScale;
+@@ -176,6 +340,49 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
+     float4 samples[4];
+     const uint nativeSampler = rdpTile.nativeSampler;
+     bool gpuTileUsesTMEM = canDecodeTMEM && gpuTileFlagRawTMEM(gpuTile.flags);
++#if defined(WEBGPU) && defined(PER_DRAW_TEXTURES) && !USE_FOR_LOOPS
++    // Every tap's texel is found first, by the native sampler's address mode or by the tile's clamp, wrap and mirror,
++    // and the taps are then loaded in one switch over the draw's texture slots (loadTileTexels()). A switch for each
++    // tap and for each way of finding its texel left a pixel shader whose slot is picked per pixel (mip LOD) with 32
++    // switches of 8 loads: one of GoldenEye's, 224 KB of WGSL, is 185 KB this way with half the loads, and builds in
++    // about 60% of the time in Firefox 158 and Chrome 155 (RTX 2070). GoldenEye's prebuilt list is 16.3 MB of WGSL
++    // instead of 19.0, and Firefox, which builds a section one shader at a time while the game waits, waited 8.7-9.4 s
++    // for its boot and 14.0-21.7 s for Dam against 10.4-11.6 and 17.7-23.3 (three runs each, interleaved). The
++    // ubershader reads its taps in a loop (USE_FOR_LOOPS), a load site already, and keeps it.
++    // Banjo-Tooie port: a stitched tile (Blend Texture Seams) is a copy padded by a texel on each side, read at its
++    // texel one in from where the tile's would be, at its full size, as the desktop build's own branch below does.
++    const bool stitched = gpuTileFlagStitched(gpuTile.flags);
++    const bool nativeAddress = !stitched && (nativeSampler != NATIVE_SAMPLER_NONE) && !gpuTileUsesTMEM;
++    int2 texels[4];
++    [unroll]
++    for (int i = 0; i < 4; i++) {
++        const int2 texelInt = texelBaseInt + int2(i >> 1, i & 1);
++        if (stitched) {
++            texels[i] = clamp(texelInt + 1, int2(0, 0), int2(gpuTile.textureDimensions.xy) - 1);
++        }
++        else if (nativeAddress) {
++            texels[i] = nativeSamplerTexel(nativeSampler, texelInt, gpuTile.textureDimensions.xy);
++        }
++        else {
++            texels[i] = clampWrapMirrorTexel(rdpTile, gpuTile, tcScale, texelInt);
++        }
++    }
++
++    if (gpuTileUsesTMEM && !stitched) {
++        samples[0] = sampleTMEM(texels[0], rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, tileTMEM(gpuTile));
++        if (filtering) {
++            samples[1] = sampleTMEM(texels[1], rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, tileTMEM(gpuTile));
++            samples[2] = sampleTMEM(texels[2], rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, tileTMEM(gpuTile));
++            samples[3] = sampleTMEM(texels[3], rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, tileTMEM(gpuTile));
++        }
++    }
++    else {
++        loadTileTexels(gpuTile, texels, (stitched || nativeAddress) ? 0 : mipLevel, filtering, samples);
++    }
++#else
++#   if !defined(WEBGPU)
++    // Banjo-Tooie port: Smooth 2D UI reads 16 taps, each through gTextures. A page hides the option (each tap would be a
++    // switch over the draw's texture slots in every shader that samples a texture), so WebGPU leaves it out.
+     if (isUpscale2D && filtering) {
+         // High-resolution 2D UI reconstruction: 4x4 clamped Catmull-Rom bicubic interpolation
+         // preserves smooth vector-like curves on fonts and HUD icons, while luminance-coupled
+@@ -262,13 +469,14 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
+         return cubic;
+     }
+ 
++#   endif
++
+     if (gpuTileFlagStitched(gpuTile.flags)) {
+-        Texture2D texture = gTextures[NonUniformResourceIndex(gpuTile.textureIndex)];
+         const int2 maxTexel = int2(gpuTile.textureDimensions.xy) - 1;
+         [unroll]
+         for (int i = 0; i < 4; i++) {
+             int2 texel = clamp(texelBaseInt + 1 + int2(i >> 1, i & 1), int2(0, 0), maxTexel);
+-            samples[i] = texture.Load(int3(texel, 0));
++            samples[i] = loadTileTexture(gpuTile, int3(texel, 0));
+         }
+     }
+     else if ((nativeSampler == NATIVE_SAMPLER_NONE) || gpuTileUsesTMEM) {
+@@ -289,23 +497,23 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
+ #endif
+     }
+     else {
+-        Texture2D texture = gTextures[NonUniformResourceIndex(gpuTile.textureIndex)];
+ #if USE_FOR_LOOPS
+         int numSamples = select_uint(filtering, 4, 1);
+         [unroll]
+         for (int i = 0; i < numSamples; i++) {
+-            samples[i] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(i >> 1, i & 1), gpuTile.textureDimensions.xy);
++            samples[i] = sampleTileTextureNative(gpuTile, nativeSampler, texelBaseInt + int2(i >> 1, i & 1));
+         }
+ #else
+-        samples[0] = sampleTextureNative(texture, nativeSampler, texelBaseInt, gpuTile.textureDimensions.xy);
++        samples[0] = sampleTileTextureNative(gpuTile, nativeSampler, texelBaseInt);
+         
+         if (filtering) {
+-            samples[1] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(0, 1), gpuTile.textureDimensions.xy);
+-            samples[2] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(1, 0), gpuTile.textureDimensions.xy);
+-            samples[3] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(1, 1), gpuTile.textureDimensions.xy);
++            samples[1] = sampleTileTextureNative(gpuTile, nativeSampler, texelBaseInt + int2(0, 1));
++            samples[2] = sampleTileTextureNative(gpuTile, nativeSampler, texelBaseInt + int2(1, 0));
++            samples[3] = sampleTileTextureNative(gpuTile, nativeSampler, texelBaseInt + int2(1, 1));
+         }
+ #endif
+     }
++#endif
+     
+     float4 sample00 = samples[0];
+     if (filtering) {
+@@ -313,22 +521,40 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
+         float4 sample01 = samples[1];
+         float4 sample10 = samples[2];
+         float4 sample11 = samples[3];
++#if FILTER_BY_ALPHA
++        // RT64_FILTER_BY_ALPHA: each texel's colour weighted by its alpha, so a texel the alpha leaves out (a palette's
++        // transparent green round a sprite) gives a filtered edge none of its colour. The filter is linear in its
++        // samples, so the weighted colour is the filtered premultiplied colour over the filtered alpha.
++        if (gFilterByAlpha) {
++            sample00.rgb *= sample00.a;
++            sample01.rgb *= sample01.a;
++            sample10.rgb *= sample10.a;
++            sample11.rgb *= sample11.a;
++        }
++#endif
++        float4 filtered;
+         if (linearFiltering) {
+-            return lerp(lerp(sample00, sample10, fracPart.x), lerp(sample01, sample11, fracPart.x), fracPart.y);
++            filtered = lerp(lerp(sample00, sample10, fracPart.x), lerp(sample01, sample11, fracPart.x), fracPart.y);
+         }
+         else {
+             const bool useAverage = filterAverage && all(abs(fracPart - 0.5f) <= (1.0f / LowPrecision));
+             if (filterAverage && useAverage) {
+-                return (sample00 + sample01 + sample10 + sample11) / 4.0f;
++                filtered = (sample00 + sample01 + sample10 + sample11) / 4.0f;
+             }
+             else {
+             // Originally written by ArthurCarvalho
+             // Sourced from https://www.emutalk.net/threads/emulating-nintendo-64-3-sample-bilinear-filtering-using-shaders.54215/
+                 float4 tri0 = lerp(sample00, sample10, fracPart.x) + (sample01 - sample00) * fracPart.y;
+                 float4 tri1 = lerp(sample11, sample01, 1.0f - fracPart.x) + (sample10 - sample11) * (1.0f - fracPart.y);
+-                return lerp(tri0, tri1, step(1.0f, fracPart.x + fracPart.y));
++                filtered = lerp(tri0, tri1, step(1.0f, fracPart.x + fracPart.y));
+             }
+         }
++#if FILTER_BY_ALPHA
++        if (gFilterByAlpha && (filtered.a > 0.0f)) {
++            filtered.rgb = saturate(filtered.rgb / filtered.a);
++        }
++#endif
++        return filtered;
+     }
+     else {
+         return sample00;
+@@ -342,6 +568,9 @@ float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputU
+     // Compensates the lack of perspective division for the UVs based on observed hardware behavior.
+     const float perspCorrectionMod = applyCorrection ? 0.5f : 1.0f;
+     float2 uvCoord = inputUV * perspCorrectionMod * float2(rdpTile.shifts, rdpTile.shiftt);
++#if FILTER_BY_ALPHA
++    gFilterByAlpha = otherMode.cvgXAlpha() || (otherMode.alphaCompare() != G_AC_NONE);
++#endif
+ 
+ #if SIMULATE_LOW_PRECISION
+     if (!gpuTileFlagHighRes(gpuTile.flags) && !gpuTileFlagUpscale2D(gpuTile.flags)) {
+@@ -402,8 +631,6 @@ float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputU
+ 
+     // Determine the RDP sample count and mip levels.
+     if (flagHasMipmaps) {
+-        // Retrieve the dimensions of the texture for either type of sampler.
+-        Texture2D texture = gTextures[NonUniformResourceIndex(gpuTile.textureIndex)];
+         if (nativeSampler == NATIVE_SAMPLER_NONE) {
+             float ddMax = max(dot(ddxUVScaled, ddxUVScaled), dot(ddyUVScaled, ddyUVScaled));
+             float mipBias = -0.25f;
+@@ -420,28 +647,7 @@ float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputU
+             float2 ddxUVNorm = ddxUV / originalSize;
+             float2 ddyUVNorm = ddyUV / originalSize;
+             
+-            // Choose the native sampler that was determined to be compatible.
+-            switch (nativeSampler) {
+-                case NATIVE_SAMPLER_WRAP_WRAP:
+-                    return texture.SampleGrad(gLinearWrapWrapSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_WRAP_MIRROR:
+-                    return texture.SampleGrad(gLinearWrapMirrorSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_WRAP_CLAMP:
+-                    return texture.SampleGrad(gLinearWrapClampSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_MIRROR_WRAP:
+-                    return texture.SampleGrad(gLinearMirrorWrapSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_MIRROR_MIRROR:
+-                    return texture.SampleGrad(gLinearMirrorMirrorSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_MIRROR_CLAMP:
+-                    return texture.SampleGrad(gLinearMirrorClampSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_CLAMP_WRAP:
+-                    return texture.SampleGrad(gLinearClampWrapSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_CLAMP_MIRROR:
+-                    return texture.SampleGrad(gLinearClampMirrorSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-                case NATIVE_SAMPLER_CLAMP_CLAMP:
+-                default:
+-                    return texture.SampleGrad(gLinearClampClampSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+-            }
++            return sampleTileTextureGrad(gpuTile, nativeSampler, nativeUVCoord, ddxUVNorm, ddyUVNorm);
+         }
+     }
+     else {
+@@ -456,6 +662,21 @@ float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputU
+     for (uint i = 0; i < numRDPSamples; i++) {
+         textureSamples[i] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[i], usesHDR, ddxUVScaled, ddyUVScaled);
+     }
++#elif defined(WEBGPU) && defined(PER_DRAW_TEXTURES)
++    // A level is its four taps' texels found and loaded (sampleTextureLevel()), most of a pixel shader with mip LOD, so
++    // the two levels are sampled in a loop the shader keeps ([loop]) and that code is in it once, not twice. Each index
++    // is a constant, or dxc keeps the arrays in memory. With RasterPS's loop over its two tiles (sampleDrawTile()), a
++    // prebuilt pixel shader with mip LOD is about 70 KB of WGSL instead of 185 (RasterPS.hlsl has what Firefox saves).
++    [loop]
++    for (uint i = 0; i < numRDPSamples; i++) {
++        const float4 levelSample = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, (i == 0) ? RDPMipLevels[0] : RDPMipLevels[1], usesHDR, ddxUVScaled, ddyUVScaled);
++        if (i == 0) {
++            textureSamples[0] = levelSample;
++        }
++        else {
++            textureSamples[1] = levelSample;
++        }
++    }
+ #else
+     textureSamples[0] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[0], usesHDR, ddxUVScaled, ddyUVScaled);
+     

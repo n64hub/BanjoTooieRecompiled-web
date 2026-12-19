@@ -1,0 +1,10 @@
+# The files tools/build_web.sh leaves out of N64Recomp-browser's rt64 patch, where its change meets this port's own
+# (patches/rt64.patch): their web change is in patches/web/rt64.patch instead, merged by hand with this port's from the
+# N64Recomp-browser commit below. The build merges in what the web has changed in them since (apply.cmake --since), and
+# stops only where that meets the port's own lines: then merge it into patches/web/rt64.patch by hand and move the
+# commit below to the one merged from.
+# merged from N64Recomp-browser 5c7c6a88438dafad0c5f40d6a7bc6d7cbec941dd
+rt64 src/hle/rt64_workload_queue.cpp
+rt64 src/render/rt64_shader_library.cpp
+rt64 src/shaders/RasterPS.hlsl
+rt64 src/shaders/TextureSampler.hlsli
