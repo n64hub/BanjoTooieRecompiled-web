@@ -2052,7 +2052,7 @@ index 00a72f6..6d3ec68 100644
      };
  
 diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
-index 7de5b69..98eae62 100644
+index 7de5b69..8900e6a 100644
 --- a/src/hle/rt64_present_queue.cpp
 +++ b/src/hle/rt64_present_queue.cpp
 @@ -4,12 +4,176 @@
@@ -2079,7 +2079,7 @@ index 7de5b69..98eae62 100644
 +    // (,<x>,<y>,<w>,<h> after t1; a close-up of one face at step 1 costs a few MB/s instead of ~600). Record: "FDMP", u32 seq, u32 index in its game frame, u32 frames in
 +    // that game frame, f64 t, u32 w, u32 h, then w*h*3 RGB. One readback per present; never set in normal play.
 +    namespace {
-+        struct FrameDump {
++        struct BtFrameDump {
 +            bool parsed = false;
 +            FILE *file = nullptr;
 +            uint32_t step = 5;
@@ -2223,8 +2223,8 @@ index 7de5b69..98eae62 100644
 +            }
 +        };
 +
-+        FrameDump &frameDump() {
-+            static FrameDump dump;
++        BtFrameDump &frameDump() {
++            static BtFrameDump dump;
 +            return dump;
 +        }
 +    }
